@@ -271,6 +271,7 @@ _TYPE_SPECIFIC_FIELDS = {
     "AUDIO": ("sources",),
     "DISPLAYMESSAGE": ("bus_numbers", "address_numbers", "message_type", "message_beeps", "ascii"),
     "FLAG": ("device_class", "invert"),
+    "DIGITALINPUT": ("device_class", "invert"),
 }
 
 # Key order used when writing components, so files stay easy to scan.

@@ -1125,3 +1125,14 @@ def test_flag_contact_is_not_a_switch_and_has_no_turn_on():
     sensor_cls = _binary_sensor_mod.TeletaskFlagBinarySensor
     assert not hasattr(sensor_cls, "async_turn_on")
     assert "binary_sensor" in _load_teletask_module("configfile").HATYPE_OPTIONS["FLAG"]
+
+
+def test_digital_input_contact_with_invert():
+    hub = _make_real_hub()
+    comp = {"function": 28, "number": 9, "description": "Deur bijkeuken", "function_name": "DIGITALINPUT",
+            "config": {"device_class": "door", "invert": True}}
+    sensor = _binary_sensor_mod.TeletaskFlagBinarySensor(hub, comp)
+    sensor._state_dict = {"state": "ON"}     # contact closed
+    assert sensor.is_on is False             # door closed
+    sensor._state_dict = {"state": "OFF"}
+    assert sensor.is_on is True

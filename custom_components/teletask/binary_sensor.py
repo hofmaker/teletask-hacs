@@ -31,9 +31,13 @@ async def async_setup_entry(
     for comp in hub.get_components_by_function(FunctionCode.INPUT):
         entities.append(TeletaskInputBinarySensor(hub, comp))
 
-    for fn in (FunctionCode.COND, FunctionCode.DIGITALINPUT):
-        for comp in hub.get_components_by_function(fn):
-            entities.append(TeletaskConditionBinarySensor(hub, comp))
+    for comp in hub.get_components_by_function(FunctionCode.COND):
+        entities.append(TeletaskConditionBinarySensor(hub, comp))
+
+    # DoIP digital inputs (HIGH = on), e.g. door and window contacts. Like a
+    # read-only flag they accept "device_class" and "invert".
+    for comp in hub.get_components_by_function(FunctionCode.DIGITALINPUT):
+        entities.append(TeletaskFlagBinarySensor(hub, comp))
 
     # FLAG with hatype "binary_sensor": read-only, e.g. a door or window
     # contact the central keeps in a flag. Can't be switched from HA.
@@ -96,11 +100,12 @@ class TeletaskConditionBinarySensor(TeletaskEntity, BinarySensorEntity):
 
 
 class TeletaskFlagBinarySensor(TeletaskEntity, BinarySensorEntity):
-    """A Teletask flag shown read-only, e.g. a door or window contact.
+    """A read-only on/off contact: a flag with hatype binary_sensor, or a
+    DoIP digital input (e.g. a door or window contact).
 
-    config.json: "hatype": "binary_sensor", optional "device_class" (door,
+    config.json: optional "device_class" (door,
     window, opening, garage_door, lock, safety, ...) and "invert": true when
-    the flag is ON for closed instead of open.
+    the input is ON for closed instead of open.
     """
 
     def __init__(self, hub, component: dict) -> None:

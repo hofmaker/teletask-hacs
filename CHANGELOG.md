@@ -30,6 +30,8 @@
   example a door or window contact the central keeps in a flag. Optional
   `"device_class"` (door, window, opening, ...) and `"invert": true` when the
   flag is on for closed.
+- **Digital inputs as door and window contacts.** DoIP digital inputs accept the
+  same `"device_class"` and `"invert"` options.
 
 ### Fixed
 - **Reconnecting stopped for good** when the connection dropped again during the
