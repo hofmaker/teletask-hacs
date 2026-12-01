@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import struct
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -663,15 +664,23 @@ class TeletaskHub:
 
     # Climate (sensor zone) ----------------------------------------------
 
-    async def async_climate_command(self, number: int, setting: int, *data: int) -> None:
-        await self._set(FunctionCode.SENSOR, number, setting, *data)
+    async def async_climate_command(
+        self, number: int, setting: int, *data: int, function: int = FunctionCode.SENSOR
+    ) -> None:
+        await self._set(function, number, setting, *data)
 
-    async def async_climate_set_target(self, number: int, celsius: float) -> None:
-        value = celsius_to_short(celsius)
-        await self._set(
-            FunctionCode.SENSOR, number, TEMP_MANUAL_TARGET, (value >> 8) & 0xFF, value & 0xFF
-        )
-        self.optimistic_merge(FunctionCode.SENSOR, number, {"target_temperature": celsius})
+    async def async_climate_set_target(
+        self, number: int, celsius: float, function: int = FunctionCode.SENSOR
+    ) -> None:
+        if function == FunctionCode.CLIMATE:
+            # DoIP: TEMPMANUAL_TARGET with a 4-byte big-endian float in °C.
+            await self._set(function, number, TEMP_MANUAL_TARGET, *struct.pack(">f", float(celsius)))
+        else:
+            value = celsius_to_short(celsius)
+            await self._set(
+                function, number, TEMP_MANUAL_TARGET, (value >> 8) & 0xFF, value & 0xFF
+            )
+        self.optimistic_merge(function, number, {"target_temperature": celsius})
 
     async def async_climate_set_preset_temperature(self, number: int, setting: int, key: str, celsius: float) -> None:
         await self._set(FunctionCode.SENSOR, number, setting, celsius_to_preset_byte(celsius))

@@ -260,3 +260,45 @@ def test_g3_frames_are_sent_one_by_one_with_a_gap():
         bytes([0x02, 0x07, 0x09, 0x01, 0x02, 0x00, 0x52]),
     ]
     assert all(b[0] - a[0] >= 0.04 for a, b in zip(chunks, chunks[1:]))
+
+
+# ---------------------------------------------------------------------------
+# Climate Control zone (DoIP API §5.4)
+# ---------------------------------------------------------------------------
+
+from client import decode_climate_g3  # noqa: E402
+
+
+def _climate_report(value, target, day, night, *, kelvin=False, preset=26, mode=95, power=255,
+                    window=0, output=8, night_cool=26.0):
+    off = 273.0 if kelvin else 0.0
+    f = lambda v: struct.pack(">f", v + off)  # noqa: E731
+    return (f(value) + f(target) + f(day) + f(night) + bytes([5, preset, mode, 89, power, window, output, 0])
+            + f(night_cool))
+
+
+@pytest.mark.parametrize("kelvin", [False, True])
+def test_climate_g3_decodes_celsius_and_kelvin(kelvin):
+    s = decode_climate_g3(_climate_report(19.7, 21.0, 21.0, 18.0, kelvin=kelvin))
+    assert s["current_temperature"] == 19.7
+    assert s["target_temperature"] == 21.0
+    assert s["day_preset"] == 21.0 and s["night_preset"] == 18.0
+    assert s["standby_offset"] == 0.5
+    assert s["preset"] == "day" and s["mode"] == "heat" and s["power"] == "ON"
+    assert s["window_open"] is False and s["output"] == 8
+    assert s["night_cool_preset"] == 26.0
+
+
+def test_climate_g3_night_and_window():
+    s = decode_climate_g3(_climate_report(20.7, 20.5, 21.0, 20.5, preset=25, window=255, power=0))
+    assert s["preset"] == "night" and s["window_open"] is True and s["power"] == "OFF"
+
+
+def test_climate_g3_is_routed_by_function():
+    from client import TeletaskClient
+    s = TeletaskClient._decode_state(FunctionCode.CLIMATE, _climate_report(18.2, 19.5, 19.5, 17.0))
+    assert s["target_temperature"] == 19.5
+
+
+def test_climate_g3_too_short():
+    assert decode_climate_g3(b"\x00" * 8) is None

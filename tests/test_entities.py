@@ -1158,3 +1158,59 @@ def test_device_identifiers_in_use():
         (2, 5): {"config": {}},
     }
     assert hub.device_identifiers_in_use() == {"home", "home_device_p1_meter", "home_2_5"}
+
+
+# ---------------------------------------------------------------------------
+# G3 climate zones (function 17), read-only option
+# ---------------------------------------------------------------------------
+
+def _climate_module():
+    """Load climate.py against a minimal homeassistant.components.climate stub."""
+    import enum
+    stub = types.ModuleType("homeassistant.components.climate")
+    stub.ATTR_TEMPERATURE = "temperature"
+
+    class ClimateEntityFeature(enum.IntFlag):
+        TARGET_TEMPERATURE = 1
+        FAN_MODE = 8
+        PRESET_MODE = 16
+        TURN_OFF = 128
+        TURN_ON = 256
+
+    class HVACMode(str, enum.Enum):
+        OFF = "off"; HEAT = "heat"; COOL = "cool"; AUTO = "auto"; DRY = "dry"; FAN_ONLY = "fan_only"  # noqa: E702
+
+    class HVACAction(str, enum.Enum):
+        OFF = "off"; HEATING = "heating"; COOLING = "cooling"  # noqa: E702
+
+    stub.ClimateEntityFeature, stub.HVACMode, stub.HVACAction = ClimateEntityFeature, HVACMode, HVACAction
+    stub.ClimateEntity = _Entity
+    sys.modules["homeassistant.components.climate"] = stub
+    sys.modules.pop("custom_components.teletask.climate", None)
+    return _load_teletask_module("climate")
+
+
+def _climate(config):
+    hub = _make_real_hub()
+    hub._set = AsyncMock()
+    hub.optimistic_merge = MagicMock()
+    comp = {"function": 17, "number": 17, "description": "Woonkamer", "function_name": "CLIMATE", "config": config}
+    return hub, _climate_module().TeletaskClimate(hub, comp)
+
+
+async def test_climate_g3_readonly_refuses_changes():
+    hub, ent = _climate({"readonly": True})
+    ent._state_dict = {"power": "ON", "target_temperature": 21.0}
+    with pytest.raises(Exception):
+        await ent.async_set_temperature(temperature=22.0)
+    hub._set.assert_not_awaited()
+
+
+async def test_climate_g3_target_is_sent_as_float_to_function_17():
+    import struct
+    hub, ent = _climate({})
+    ent._state_dict = {"power": "ON"}
+    await ent.async_set_temperature(temperature=21.5)
+    args = hub._set.await_args.args
+    assert args[0] == 17 and args[1] == 17 and args[2] == 87
+    assert bytes(args[3:]) == struct.pack(">f", 21.5)

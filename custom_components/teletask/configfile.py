@@ -22,6 +22,7 @@ KNOWN_COMPONENT_TYPES = (
     "TIMEDMOOD",
     "FLAG",
     "SENSOR",
+    "CLIMATE",
     "COND",
     "INPUT",
     "TIMEDFNC",
@@ -225,6 +226,7 @@ TYPE_LABELS = {
     "TIMEDMOOD": "Timed moods",
     "FLAG": "Flags",
     "SENSOR": "Sensors and climate zones",
+    "CLIMATE": "Climate control zones (DoIP)",
     "COND": "Conditions",
     "INPUT": "Push buttons (interface inputs)",
     "TIMEDFNC": "Timed functions",
@@ -272,6 +274,7 @@ _TYPE_SPECIFIC_FIELDS = {
     "DISPLAYMESSAGE": ("bus_numbers", "address_numbers", "message_type", "message_beeps", "ascii"),
     "FLAG": ("device_class", "invert"),
     "DIGITALINPUT": ("device_class", "invert"),
+    "CLIMATE": ("hvac_modes", "readonly"),
 }
 
 # Key order used when writing components, so files stay easy to scan.
@@ -281,11 +284,11 @@ _KEY_ORDER = (
     "gas_type", "gas_min", "gas_max", "pulses_per_unit", "total_unit_of_measurement",
     "hvac_modes", "fan", "tilt", "sun_protection", "sources",
     "bus_numbers", "address_numbers", "message_type", "message_beeps", "ascii",
-    "device_class", "invert", "device",
+    "device_class", "invert", "device", "readonly",
 )
 _INT_FIELDS = ("number", "pulse_ms", "message_beeps")
 # Editor selects return text; these keys are stored as JSON booleans.
-_BOOL_FIELDS = ("ascii", "tilt", "sun_protection", "fan", "invert")
+_BOOL_FIELDS = ("ascii", "tilt", "sun_protection", "fan", "invert", "readonly")
 
 
 def editable_fields(type_name: str) -> tuple[str, ...]:

@@ -34,6 +34,7 @@ class FunctionCode(IntEnum):
     GENMOOD        = 10
     DIMMERGRP      = 13   # DoIP only
     FLAG           = 15
+    CLIMATE        = 17   # DoIP (G3) climate control zone; same number as its sensor zone
     SENSOR         = 20   # sensor zone; also the climate zone in the library protocol
     DIGITALINPUT   = 28   # DoIP only: wired digital input, HIGH/LOW
     AUDIO          = 31
@@ -62,6 +63,7 @@ TYPE_FUNCTIONS: dict[str, FunctionCode] = {
     "TIMEDMOOD": FunctionCode.TIMEDMOOD,
     "FLAG": FunctionCode.FLAG,
     "SENSOR": FunctionCode.SENSOR,
+    "CLIMATE": FunctionCode.CLIMATE,
     "COND": FunctionCode.COND,
     "INPUT": FunctionCode.INPUT,
     "DIGITALINPUT": FunctionCode.DIGITALINPUT,
@@ -378,6 +380,52 @@ def decode_climate(data: bytes) -> dict[str, Any]:
         result["direction"] = data[15]
     if len(data) > 17:
         result["night_cool_preset"] = short_to_celsius(_short(data, 16))
+    return result
+
+
+def _g3_celsius(data: bytes, offset: int) -> float | None:
+    """A G3 climate temperature float, in °C.
+
+    The DoIP API says climate values are °C, but sensor zones of the same
+    central report Kelvin. A value above 150 can't be °C indoors, so it is read
+    as Kelvin; that way both cases come out right.
+    """
+    value = decode_float(data, offset)
+    if value is None:
+        return None
+    if value > 150:
+        value -= G3_TEMPERATURE_OFFSET
+    return round(value, 1)
+
+
+def decode_climate_g3(data: bytes) -> dict[str, Any] | None:
+    """Decode a DoIP (G3) Climate Control zone report (DoIP API 2026, §5.4).
+
+    [0-3] value  [4-7] target  [8-11] day  [12-15] night (floats, °C)
+    [16] standby offset (0.1 °C)  [17] active preset  [18] mode  [19] speed
+    [20] power  [21] window (255 = open)  [22] 128 cooling / 8 heating
+    [23] unused  [24-27] night preset when cooling
+    """
+    if len(data) < 16:
+        return None
+    result: dict[str, Any] = {
+        "current_temperature": _g3_celsius(data, 0),
+        "target_temperature": _g3_celsius(data, 4),
+        "day_preset": _g3_celsius(data, 8),
+        "night_preset": _g3_celsius(data, 12),
+    }
+    if len(data) > 16:
+        result["standby_offset"] = data[16] / 10.0
+    if len(data) > 20:
+        result["preset"] = CLIMATE_PRESETS.get(data[17])
+        result["mode"] = CLIMATE_MODES.get(data[18])
+        result["fan_speed"] = CLIMATE_FAN_SPEEDS.get(data[19])
+        result["power"] = "ON" if data[20] == STATE_ON else "OFF"
+    if len(data) > 22:
+        result["window_open"] = data[21] == STATE_ON
+        result["output"] = data[22]  # 128 = cooling, 8 = heating
+    if len(data) > 27:
+        result["night_cool_preset"] = _g3_celsius(data, 24)
     return result
 
 
@@ -1035,6 +1083,8 @@ class TeletaskClient:
             # FNC_TPKEY: 1 = short press, 2 = long press (closed), 3 = end of long press
             input_map = {1: "SHORT_PRESS", 2: "CLOSED", 3: "OPEN"}
             return {"state": input_map.get(param1, "OPEN")}
+        if function == FunctionCode.CLIMATE:
+            return decode_climate_g3(state_bytes)
         if function == FunctionCode.SENSOR:
             # Default decoding (temperature); the hub re-decodes per sensor type.
             return decode_sensor("TEMPERATURE", state_bytes)

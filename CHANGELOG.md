@@ -30,6 +30,11 @@
   example a door or window contact the central keeps in a flag. Optional
   `"device_class"` (door, window, opening, ...) and `"invert": true` when the
   flag is on for closed.
+- **Thermostats on G3 centrals.** A `CLIMATE` component (DoIP Climate Control,
+  function 17, same number as its sensor zone) is a climate entity: measured and
+  target temperature, day/night/standby preset, mode, power, window open and
+  heating/cooling. `"readonly": true` shows a zone without allowing changes. A
+  manual target is sent as a 4-byte float. Values above 150 are read as Kelvin.
 - **Bundle components under one device.** `"device": "P1-meter"` on several
   components puts them under one device instead of one device each, e.g. the
   zones of a P1 meter or a set of status flags.

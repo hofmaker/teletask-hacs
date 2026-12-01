@@ -1,8 +1,12 @@
-"""Teletask climate platform — sensor zones of type TEMPERATURECONTROL.
+"""Teletask climate platform.
 
 In the library protocol (PICOS, MICROS+) a climate zone is a SENSOR (function
-20): its report carries the measured value, target, presets, mode, fan speed
-and power, and it is controlled with the SET_TEMP* settings.
+20) of type TEMPERATURECONTROL. On a G3 central (DoIP, PROSOFT 5) it is a
+CLIMATE component (function 17) with the same number as its sensor zone.
+Both report the measured value, target, presets, mode, fan speed and power,
+and are controlled with the same TEMP* settings.
+
+"readonly": true in config.json shows the zone without allowing changes.
 """
 from __future__ import annotations
 
@@ -19,6 +23,7 @@ from homeassistant.components.climate import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfTemperature
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .client import (
@@ -69,11 +74,16 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     hub: TeletaskHub = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities(
+    entities = [
         TeletaskClimate(hub, comp)
         for comp in hub.get_components_by_function(FunctionCode.SENSOR)
         if is_climate_zone(comp)
-    )
+    ]
+    entities += [
+        TeletaskClimate(hub, comp)
+        for comp in hub.get_components_by_function(FunctionCode.CLIMATE)
+    ]
+    async_add_entities(entities)
 
 
 class TeletaskClimate(TeletaskEntity, ClimateEntity):
@@ -96,6 +106,8 @@ class TeletaskClimate(TeletaskEntity, ClimateEntity):
             HVACMode(m) for m in modes if m in {mode.value for mode in _HVAC_SETTINGS}
         ]
         self._has_fan = bool(config.get("fan", False))
+        readonly = config.get("readonly")
+        self._readonly = readonly is True or str(readonly).lower() == "true"
         if self._has_fan:
             self._attr_fan_modes = list(_FAN_SETTINGS)
         features = (
@@ -106,6 +118,8 @@ class TeletaskClimate(TeletaskEntity, ClimateEntity):
         )
         if self._has_fan:
             features |= ClimateEntityFeature.FAN_MODE
+        if self._readonly:
+            features = ClimateEntityFeature(0)
         self._attr_supported_features = features
 
     # -- state -----------------------------------------------------------
@@ -157,26 +171,43 @@ class TeletaskClimate(TeletaskEntity, ClimateEntity):
 
     @property
     def extra_state_attributes(self) -> dict:
-        keys = ("day_preset", "night_preset", "night_cool_preset", "standby_offset", "frost_or_window")
-        return {k: self._state_dict[k] for k in keys if k in self._state_dict}
+        keys = ("day_preset", "night_preset", "night_cool_preset", "standby_offset",
+                "frost_or_window", "window_open")
+        attrs = {k: self._state_dict[k] for k in keys if k in self._state_dict}
+        if self._readonly:
+            attrs["readonly"] = True
+        return attrs
 
     # -- commands ----------------------------------------------------------
 
+    def _check_writable(self) -> None:
+        if self._readonly:
+            raise HomeAssistantError(
+                f"{self._description} is read-only (\"readonly\": true in config.json)"
+            )
+
+    async def _command(self, setting: int) -> None:
+        self._check_writable()
+        await self._hub.async_climate_command(self._number, setting, function=self._function)
+
     async def _ensure_on(self) -> None:
         if not self._is_on:
-            await self._hub.async_climate_command(self._number, STATE_ON)
+            await self._command(STATE_ON)
 
     async def async_turn_on(self) -> None:
-        await self._hub.async_climate_command(self._number, STATE_ON)
-        self._hub.optimistic_merge(FunctionCode.SENSOR, self._number, {"power": "ON"})
+        await self._command(STATE_ON)
+        self._hub.optimistic_merge(self._function, self._number, {"power": "ON"})
 
     async def async_turn_off(self) -> None:
-        await self._hub.async_climate_command(self._number, STATE_OFF)
-        self._hub.optimistic_merge(FunctionCode.SENSOR, self._number, {"power": "OFF"})
+        await self._command(STATE_OFF)
+        self._hub.optimistic_merge(self._function, self._number, {"power": "OFF"})
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
+        self._check_writable()
         if (temperature := kwargs.get(ATTR_TEMPERATURE)) is not None:
-            await self._hub.async_climate_set_target(self._number, float(temperature))
+            await self._hub.async_climate_set_target(
+                self._number, float(temperature), function=self._function
+            )
         if (mode := kwargs.get("hvac_mode")) is not None:
             await self.async_set_hvac_mode(mode)
 
@@ -185,16 +216,16 @@ class TeletaskClimate(TeletaskEntity, ClimateEntity):
             await self.async_turn_off()
             return
         await self._ensure_on()
-        await self._hub.async_climate_command(self._number, _HVAC_SETTINGS[hvac_mode])
+        await self._command(_HVAC_SETTINGS[hvac_mode])
         reported = next(k for k, v in _REPORTED_MODES.items() if v == hvac_mode)
-        self._hub.optimistic_merge(FunctionCode.SENSOR, self._number, {"power": "ON", "mode": reported})
+        self._hub.optimistic_merge(self._function, self._number, {"power": "ON", "mode": reported})
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         await self._ensure_on()
-        await self._hub.async_climate_command(self._number, _PRESET_SETTINGS[preset_mode])
-        self._hub.optimistic_merge(FunctionCode.SENSOR, self._number, {"power": "ON", "preset": preset_mode})
+        await self._command(_PRESET_SETTINGS[preset_mode])
+        self._hub.optimistic_merge(self._function, self._number, {"power": "ON", "preset": preset_mode})
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         await self._ensure_on()
-        await self._hub.async_climate_command(self._number, _FAN_SETTINGS[fan_mode])
-        self._hub.optimistic_merge(FunctionCode.SENSOR, self._number, {"power": "ON", "fan_speed": fan_mode})
+        await self._command(_FAN_SETTINGS[fan_mode])
+        self._hub.optimistic_merge(self._function, self._number, {"power": "ON", "fan_speed": fan_mode})
