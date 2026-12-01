@@ -166,11 +166,17 @@ async def test_drop_closes_socket_and_calls_back_once():
         assert calls[0]  # a reason is known
 
 
-async def test_send_while_disconnected_does_not_warn(caplog):
+async def test_background_send_while_disconnected_does_not_warn(caplog):
     client = _client(1)
     with caplog.at_level("WARNING"):
-        await client.set_state(1, 1, 255)
+        await client.groupget(1, 1)   # background traffic: debug only, no error
     assert "Cannot send" not in caplog.text
+
+
+async def test_user_command_while_disconnected_raises():
+    client = _client(1)
+    with pytest.raises(client_mod.TeletaskNotConnectedError):
+        await client.set_state(1, 1, 255)
 
 
 def test_refusal_frame_in_stream_is_recorded():

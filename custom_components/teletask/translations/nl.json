@@ -157,5 +157,19 @@
         }
       }
     }
+  },
+  "exceptions": {
+    "message_and_lines": {
+      "message": "Geef een bericht of lijn 1/lijn 2, niet allebei."
+    },
+    "no_text": {
+      "message": "Geef een bericht of een lijn 1/lijn 2 om te tonen."
+    },
+    "unknown_source": {
+      "message": "Onbekende audiobron \"{source}\". Beschikbare bronnen: {sources}."
+    },
+    "not_connected": {
+      "message": "Niet verstuurd: de Teletask-centrale op {host}:{port} is niet verbonden ({error}). De integratie probeert elke 30 seconden opnieuw; kijk bij Instellingen > Herstellingen als ze offline blijft."
+    }
   }
 }

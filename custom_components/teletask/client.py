@@ -458,6 +458,10 @@ def _display_line_bytes(text: str, ascii_mode: bool) -> bytes:
     return encoded
 
 
+class TeletaskNotConnectedError(Exception):
+    """A command could not be sent because the central is not connected."""
+
+
 class TeletaskClient:
     """Async TCP client for the Teletask binary protocol."""
 
@@ -490,7 +494,7 @@ class TeletaskClient:
         self._keep_alive_task: asyncio.Task | None = None
         self._receive_task: asyncio.Task | None = None
         self._subscribed_components: list[tuple[int, int]] = []
-        self.last_error: str | None = None  # reason of the last failed connect()
+        self.last_error: str | None = None  # why the last connect failed or the connection dropped
         self.refusal_code: int | None = None  # code of the last 0x0E refusal, if any
 
     # ------------------------------------------------------------------
@@ -622,7 +626,10 @@ class TeletaskClient:
                 pass
 
     def _stop_tasks(self) -> None:
-        current = asyncio.current_task()
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:  # called outside the event loop
+            current = None
         for task in (self._keep_alive_task, self._receive_task):
             if task is not None and task is not current and not task.done():
                 task.cancel()
@@ -638,7 +645,7 @@ class TeletaskClient:
     # ------------------------------------------------------------------
 
     async def set_state(self, function: int, number: int, param1: int, *data: int | None) -> None:
-        await self._send(self._build_set(function, number, param1, *data))
+        await self._send(self._build_set(function, number, param1, *data), strict=True)
 
     async def display_message(
         self,
@@ -654,7 +661,7 @@ class TeletaskClient:
         await self._send(self._build_display_message(
             buses, addresses, line1, line2,
             is_message=is_message, ascii_mode=ascii_mode, beeps=beeps,
-        ))
+        ), strict=True)
 
     async def subscribe_device(self, function: int, number: int) -> None:
         """DoIP per-device subscription (0x22); needed for badge access reports."""
@@ -796,8 +803,17 @@ class TeletaskClient:
             return f"{name} {self._fn_name(fn)}"
         return f"{name} {data.hex(' ')}"
 
-    async def _send(self, data: bytes) -> None:
+    async def _send(self, data: bytes, *, strict: bool = False) -> None:
+        """Write a frame to the central.
+
+        With ``strict`` (commands a user asked for) a frame that can't be sent
+        raises TeletaskNotConnectedError, so the caller can report it instead
+        of pretending it worked. Background traffic (subscriptions, state
+        requests, keep-alives) only logs.
+        """
         if not self._connected or self._writer is None:
+            if strict:
+                raise TeletaskNotConnectedError(self.last_error or "not connected")
             # Not a warning: while the central is unreachable every entity
             # update would log this, thousands of times. The hub already
             # warns once when the connection is lost.
@@ -805,6 +821,8 @@ class TeletaskClient:
             return
         async with self._send_lock:
             if not self._connected or self._writer is None:
+                if strict:
+                    raise TeletaskNotConnectedError(self.last_error or "not connected")
                 return
             _LOGGER.debug("TX %-10s  raw: %s", self._describe_tx(data), data.hex(" "))
             try:
@@ -814,7 +832,9 @@ class TeletaskClient:
                     await asyncio.sleep(self._send_gap)
             except (OSError, ConnectionResetError) as exc:
                 _LOGGER.debug("Send failed: %s", exc)
-                self._handle_disconnect(f"send failed: {exc}")
+                self._handle_disconnect(f"send failed: {str(exc) or type(exc).__name__}")
+                if strict:
+                    raise TeletaskNotConnectedError(str(exc) or type(exc).__name__) from exc
 
     # ------------------------------------------------------------------
     # Receiving
@@ -865,14 +885,14 @@ class TeletaskClient:
             except asyncio.TimeoutError:
                 continue
             except (OSError, ConnectionResetError) as exc:
-                reason = f"connection lost: {exc}"
+                reason = f"connection lost: {str(exc) or type(exc).__name__}"
                 break
             except asyncio.CancelledError:
                 return
         if reader is self._reader:
             self._handle_disconnect(reason)
 
-    def _handle_disconnect(self, reason: str) -> None:
+    def _handle_disconnect(self, reason: str = "connection lost") -> None:
         """Close this connection and notify the hub so it schedules a reconnect."""
         if not self._connected:
             return  # already handled
