@@ -1213,4 +1213,4 @@ async def test_climate_g3_target_is_sent_as_float_to_function_17():
     await ent.async_set_temperature(temperature=21.5)
     args = hub._set.await_args.args
     assert args[0] == 17 and args[1] == 17 and args[2] == 87
-    assert bytes(args[3:]) == struct.pack(">f", 21.5)
+    assert bytes(args[3:]) == struct.pack(">f", 21.5 + 273.0)  # Kelvin, as a Palas expects

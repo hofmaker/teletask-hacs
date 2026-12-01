@@ -43,6 +43,7 @@ from .client import (
     celsius_to_preset_byte,
     celsius_to_short,
     decode_sensor,
+    G3_TEMPERATURE_OFFSET,
     G3_UNSUPPORTED_FUNCTIONS,
     display_line_length,
     display_targets,
@@ -673,8 +674,11 @@ class TeletaskHub:
         self, number: int, celsius: float, function: int = FunctionCode.SENSOR
     ) -> None:
         if function == FunctionCode.CLIMATE:
-            # DoIP: TEMPMANUAL_TARGET with a 4-byte big-endian float in °C.
-            await self._set(function, number, TEMP_MANUAL_TARGET, *struct.pack(">f", float(celsius)))
+            # DoIP: TEMPMANUAL_TARGET with a 4-byte big-endian float. The API
+            # says °C, but a Palas reads it as Kelvin (20.0 showed as -253 °C
+            # in PROSOFT on 01/12/2026), like its sensor reports.
+            kelvin = float(celsius) + G3_TEMPERATURE_OFFSET
+            await self._set(function, number, TEMP_MANUAL_TARGET, *struct.pack(">f", kelvin))
         else:
             value = celsius_to_short(celsius)
             await self._set(
