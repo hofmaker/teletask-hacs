@@ -972,6 +972,7 @@ class TestConnectionStatusSensor:
         hub._client = _FakeClient([])
         sensor = _status_entity(TeletaskCentralConnectionStatusSensor, hub)
         assert sensor._attr_unique_id == "teletask_home_central_connection_status"
+        assert sensor._attr_entity_category is None  # shown on auto dashboards
         assert sensor.native_value == "unreachable"
         await sensor.async_added_to_hass()
         sensor._handle_status()

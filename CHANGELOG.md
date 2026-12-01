@@ -17,7 +17,8 @@
   of reporting "Reconnected" and then "Connection reset by peer". A Repairs entry
   explains the two causes and the fix right away, and a new diagnostic sensor
   **Connection status** (`connected`, `license_refused`, `refused`,
-  `unreachable`) shows it on the central device.
+  `unreachable`) shows it on the central device. It is not a diagnostic entity,
+  so auto-generated dashboards show it in the central's area as a health check.
 
 ### Fixed
 - **Reconnecting stopped for good** when the connection dropped again during the

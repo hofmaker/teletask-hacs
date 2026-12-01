@@ -92,13 +92,19 @@ class TeletaskCentralConnectionStatusSensor(TeletaskCentralStatusEntity, SensorE
     """Why the control connection is up or down.
 
     connected, license_refused (no DoIP licence, test period expired, or another
-    client already uses the only allowed connection), refused (another refusal code, e.g. the central is starting up)
-    or unreachable. The Connection binary sensor only says up or down; this one
-    says what to do about it, and can drive a notification automation.
+    client already uses the only allowed connection), refused (another refusal
+    code, e.g. the central is starting up) or unreachable. The Connection binary
+    sensor only says up or down; this one says what to do about it, and can
+    drive a notification automation.
+
+    Not a diagnostic entity, unlike the central's other status entities:
+    auto-generated dashboards hide diagnostic entities, and this one is meant
+    to be seen there as a health check.
     """
 
     _key = "connection_status"
     _attr_name = "Connection status"
+    _attr_entity_category = None
     _attr_translation_key = "connection_status"
     _attr_icon = "mdi:lan-check"
     _attr_device_class = SensorDeviceClass.ENUM
