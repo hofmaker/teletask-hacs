@@ -1098,3 +1098,30 @@ def test_meter_values_are_decoded_directly_on_g3():
     for sensor_type, value in (("POWER", 2443.0), ("ENERGY", 2.5), ("CURRENT", 9.0)):
         result = _client_mod.decode_sensor(sensor_type, struct.pack(">f", value), g3=True)
         assert result["value"] == value
+
+
+# ---------------------------------------------------------------------------
+# Flags as read-only contacts (hatype binary_sensor)
+# ---------------------------------------------------------------------------
+
+def _flag(config):
+    return {"function": 15, "number": 8, "description": "Voordeur privé", "function_name": "FLAG",
+            "ha_type": config.get("hatype"), "config": config}
+
+
+@pytest.mark.parametrize(("invert", "state", "expected"), [
+    (False, "ON", True), (False, "OFF", False), (True, "ON", False), (True, "OFF", True),
+    (False, None, None),
+])
+def test_flag_contact_state(invert, state, expected):
+    hub = _make_real_hub()
+    sensor = _binary_sensor_mod.TeletaskFlagBinarySensor(
+        hub, _flag({"hatype": "binary_sensor", "invert": invert, "device_class": "door"}))
+    sensor._state_dict = {"state": state} if state else {}
+    assert sensor.is_on is expected
+
+
+def test_flag_contact_is_not_a_switch_and_has_no_turn_on():
+    sensor_cls = _binary_sensor_mod.TeletaskFlagBinarySensor
+    assert not hasattr(sensor_cls, "async_turn_on")
+    assert "binary_sensor" in _load_teletask_module("configfile").HATYPE_OPTIONS["FLAG"]

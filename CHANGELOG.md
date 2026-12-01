@@ -25,6 +25,12 @@
   interface (TDS12340BE): real-time use, total, quarter-hour and month peak and
   the current per phase.
 
+- **Flags as read-only contacts.** A flag with `"hatype": "binary_sensor"` is
+  shown as a binary sensor that can't be switched from Home Assistant, for
+  example a door or window contact the central keeps in a flag. Optional
+  `"device_class"` (door, window, opening, ...) and `"invert": true` when the
+  flag is on for closed.
+
 ### Fixed
 - **Reconnecting stopped for good** when the connection dropped again during the
   resubscribe after a reconnect: the retry loop ended and nothing started a new

@@ -250,7 +250,7 @@ HATYPE_OPTIONS = {
     "LOCMOOD": ("scene", "switch"),
     "GENMOOD": ("scene", "switch"),
     "TIMEDMOOD": ("scene", "switch"),
-    "FLAG": ("switch", "input_boolean"),
+    "FLAG": ("switch", "input_boolean", "binary_sensor"),
     "TIMEDFNC": ("switch", "scene"),
 }
 
@@ -270,6 +270,7 @@ _TYPE_SPECIFIC_FIELDS = {
     "MOTORGRP": ("tilt", "sun_protection"),
     "AUDIO": ("sources",),
     "DISPLAYMESSAGE": ("bus_numbers", "address_numbers", "message_type", "message_beeps", "ascii"),
+    "FLAG": ("device_class", "invert"),
 }
 
 # Key order used when writing components, so files stay easy to scan.
@@ -279,10 +280,11 @@ _KEY_ORDER = (
     "gas_type", "gas_min", "gas_max", "pulses_per_unit", "total_unit_of_measurement",
     "hvac_modes", "fan", "tilt", "sun_protection", "sources",
     "bus_numbers", "address_numbers", "message_type", "message_beeps", "ascii",
+    "device_class", "invert",
 )
 _INT_FIELDS = ("number", "pulse_ms", "message_beeps")
 # Editor selects return text; these keys are stored as JSON booleans.
-_BOOL_FIELDS = ("ascii", "tilt", "sun_protection", "fan")
+_BOOL_FIELDS = ("ascii", "tilt", "sun_protection", "fan", "invert")
 
 
 def editable_fields(type_name: str) -> tuple[str, ...]:

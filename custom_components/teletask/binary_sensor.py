@@ -35,6 +35,12 @@ async def async_setup_entry(
         for comp in hub.get_components_by_function(fn):
             entities.append(TeletaskConditionBinarySensor(hub, comp))
 
+    # FLAG with hatype "binary_sensor": read-only, e.g. a door or window
+    # contact the central keeps in a flag. Can't be switched from HA.
+    for comp in hub.get_components_by_function(FunctionCode.FLAG):
+        if comp.get("ha_type") == "binary_sensor":
+            entities.append(TeletaskFlagBinarySensor(hub, comp))
+
     async_add_entities(entities)
 
 
@@ -87,6 +93,36 @@ class TeletaskConditionBinarySensor(TeletaskEntity, BinarySensorEntity):
     @property
     def is_on(self) -> bool:
         return self._state_dict.get("state") == "ON"
+
+
+class TeletaskFlagBinarySensor(TeletaskEntity, BinarySensorEntity):
+    """A Teletask flag shown read-only, e.g. a door or window contact.
+
+    config.json: "hatype": "binary_sensor", optional "device_class" (door,
+    window, opening, garage_door, lock, safety, ...) and "invert": true when
+    the flag is ON for closed instead of open.
+    """
+
+    def __init__(self, hub, component: dict) -> None:
+        super().__init__(hub, component)
+        config = component.get("config", {})
+        self._invert = config.get("invert") is True or str(config.get("invert")).lower() == "true"
+        device_class = config.get("device_class")
+        if device_class:
+            try:
+                self._attr_device_class = BinarySensorDeviceClass(str(device_class).lower())
+            except ValueError:
+                _LOGGER.warning(
+                    "Flag %s: unknown device_class %r ignored",
+                    component.get("number"), device_class,
+                )
+
+    @property
+    def is_on(self) -> bool | None:
+        state = self._state_dict.get("state")
+        if state not in ("ON", "OFF"):
+            return None
+        return (state == "ON") != self._invert
 
 
 class TeletaskCentralConnectionSensor(TeletaskCentralStatusEntity, BinarySensorEntity):
