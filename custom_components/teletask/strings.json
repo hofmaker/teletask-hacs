@@ -108,6 +108,10 @@
     "central_unreachable": {
       "title": "Teletask central unit unreachable",
       "description": "Home Assistant can't reach the Teletask central unit **{central_id}** at `{host}:{port}` since {since}.\n\nLast error: {error}\n\nTeletask lights, switches and scenes can't be controlled and their states aren't updated until it's back. The integration keeps retrying every 30 seconds, and this message disappears by itself once the connection is restored.\n\nCheck that the central unit is powered on and on the network, and that no other application is using all of its TCP connections."
+    },
+    "license_refused": {
+      "title": "Teletask central refuses the connection: licence or in use",
+      "description": "The Teletask central unit **{central_id}** at `{host}:{port}` refuses the connection since {since} (code 0E 00: no free DoIP connection).\n\nTwo possible causes:\n\n1. **Licence.** There is no DoIP licence (TDS15132), or the 3-day test period after the last project download has expired. Fix: open the project in PROSOFT, import the (test) licence under Extra → Licenses, save, and send the project to the central unit.\n2. **In use.** Another client already uses the connection, for example a second Home Assistant (such as an old Docker install), PROSOFT or the Teletask app. Fix: stop that client.\n\nThe integration retries every 30 seconds and reconnects by itself; this message then disappears."
     }
   },
   "services": {
@@ -138,6 +142,18 @@
         "ascii": {
           "name": "ASCII",
           "description": "On: 16 ASCII characters per line. Off: 8 characters of any kind. Left out: the display's default, or else ASCII when the text allows it."
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "connection_status": {
+        "state": {
+          "connected": "Connected",
+          "license_refused": "Refused: licence or in use",
+          "refused": "Refused by central",
+          "unreachable": "Unreachable"
         }
       }
     }

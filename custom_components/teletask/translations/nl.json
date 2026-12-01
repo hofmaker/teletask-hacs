@@ -1,0 +1,161 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to Teletask Central Unit",
+        "description": "Enter the connection details for your Teletask central unit.",
+        "data": {
+          "host": "IP Address / Hostname",
+          "port": "TCP Port",
+          "central_id": "Central Unit ID"
+        },
+        "data_description": {
+          "host": "The IP address or hostname of your Teletask central unit.",
+          "port": "TCP port of the central unit — default is {default_port}.",
+          "central_id": "A unique name to identify this central unit, e.g. my_teletask."
+        }
+      },
+      "config": {
+        "title": "Teletask Component Configuration",
+        "description": "Enter the path to your config.json file on the Home Assistant server.\n\nExample: `{example_path}`\n\nRelative paths are resolved from your Home Assistant configuration folder, and the file must be inside it. The path is remembered: after editing the file, just reload the integration.",
+        "data": {
+          "config_file_path": "Path to config.json"
+        },
+        "data_description": {
+          "config_file_path": "Full or relative path to your Teletask config.json file, e.g. teletask/config.json"
+        }
+      }
+    },
+    "error": {
+      "cannot_resolve": "Hostname could not be resolved. Check that the hostname is correct and your DNS is working.",
+      "cannot_connect": "Cannot connect to the Teletask central unit. Check the hostname or IP address and port.",
+      "file_not_found": "File not found: {error}",
+      "invalid_json": "The file is not valid JSON — {error}",
+      "invalid_config": "Configuration problem — {error}",
+      "cannot_read_file": "Could not read the file: {error}",
+      "path_outside_config": "For security reasons, the file must be inside the Home Assistant configuration folder ({error}).",
+      "unknown": "Unexpected error — check the Home Assistant logs."
+    },
+    "abort": {
+      "already_configured": "This Teletask central unit is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Teletask Configuration",
+        "description": "Linked config file: `{path}`",
+        "menu_options": {
+          "edit_components": "Edit components",
+          "edit_yaml": "Edit as YAML (advanced)",
+          "reload_file": "Reload from file",
+          "settings": "Settings"
+        }
+      },
+      "reload_file": {
+        "title": "Reload from File",
+        "description": "Read the component configuration from this file and reload the integration. Change the path to link a different file.\n\nExample: `{example_path}`",
+        "data": {
+          "config_file_path": "Path to config.json"
+        },
+        "data_description": {
+          "config_file_path": "Relative paths are resolved from your Home Assistant configuration folder."
+        }
+      },
+      "settings": {
+        "title": "Settings",
+        "data": {
+          "debug_log": "Enable debug logging (TX/RX bytes)"
+        },
+        "data_description": {
+          "debug_log": "Logs every sent and received byte to the Home Assistant log at DEBUG level. Disable when not actively debugging."
+        }
+      },
+      "edit_components": {
+        "title": "Edit Components",
+        "description": "Choose a component type to add, change or remove its components. You can edit several types before saving.\n\n{status}"
+      },
+      "edit_type": {
+        "title": "{type}",
+        "description": "Click a component to edit it, or use **Add** to create one.\n\n- Entities keep their entity IDs as long as the number stays the same.\n- **Area** only applies when a component's device is first created. To move an existing device, change its area in Home Assistant.\n- A removed component's entity stays behind as unavailable; delete it under Settings → Entities if you don't need it.\n\nChanges are saved when you choose **Save changes and reload** on the previous screen.",
+        "data": {
+          "components": "Components"
+        }
+      },
+      "edit_yaml": {
+        "title": "Edit as YAML",
+        "description": "{note}Edit the full configuration. Saving checks it, writes it to {target} as JSON, and reloads the integration.",
+        "data": {
+          "config": "Configuration"
+        }
+      }
+    },
+    "error": {
+      "file_not_found": "File not found: {error}",
+      "invalid_json": "Not valid JSON — {error}",
+      "invalid_config": "Configuration problem — {error}",
+      "cannot_read_file": "Could not read the file: {error}",
+      "cannot_write_file": "Could not save the file: {error}",
+      "path_outside_config": "The file must be inside the Home Assistant configuration folder ({error})."
+    },
+    "abort": {
+      "no_changes": "No changes were made.",
+      "config_invalid": "The configuration can't be opened in the component editor because it has an error: {error}\n\nFix it with **Edit as YAML** or in the file, then try again.",
+      "cannot_write_file": "Could not save the file: {error}"
+    }
+  },
+  "issues": {
+    "central_unreachable": {
+      "title": "Teletask-centrale onbereikbaar",
+      "description": "Home Assistant bereikt de Teletask-centrale **{central_id}** op `{host}:{port}` niet sinds {since}.\n\nLaatste fout: {error}\n\nTeletask-lichten, schakelaars en scènes kunnen niet bediend worden en hun toestand wordt niet bijgewerkt tot de verbinding terug is. De integratie probeert elke 30 seconden opnieuw, en deze melding verdwijnt vanzelf zodra de verbinding hersteld is.\n\nControleer of de centrale aan staat en op het netwerk zit."
+    },
+    "license_refused": {
+      "title": "Teletask-centrale weigert de verbinding: licentie of bezet",
+      "description": "De Teletask-centrale **{central_id}** op `{host}:{port}` weigert de verbinding sinds {since} (code 0E 00: geen vrije DoIP-verbinding).\n\nTwee mogelijke oorzaken:\n\n1. **Licentie.** Er is geen DoIP-licentie (TDS15132), of de testperiode van 3 dagen na het laatste doorsturen van het project is voorbij. Oplossing: open het project in PROSOFT, importeer de (test)licentie via Extra → Licenses, sla op en stuur het project naar de centrale.\n2. **Bezet.** Een ander programma gebruikt de verbinding al, bijvoorbeeld een tweede Home Assistant (zoals een oude installatie in Docker), PROSOFT of de Teletask-app. Oplossing: stop dat programma.\n\nDe integratie probeert elke 30 seconden opnieuw en verbindt dan vanzelf; deze melding verdwijnt daarna."
+    }
+  },
+  "services": {
+    "send_display_message": {
+      "name": "Send display message",
+      "description": "Show text on the Teletask touch panels of a display message.",
+      "fields": {
+        "message": {
+          "name": "Message",
+          "description": "One text, spread over both lines. Not together with line 1 or line 2."
+        },
+        "line1": {
+          "name": "Line 1",
+          "description": "The first line of the display."
+        },
+        "line2": {
+          "name": "Line 2",
+          "description": "The second line of the display."
+        },
+        "message_type": {
+          "name": "Type",
+          "description": "Message or alarm. Left out: the display's default in config.json, or else alarm."
+        },
+        "beeps": {
+          "name": "Beeps",
+          "description": "How many times the panels beep (0-255). Left out: the display's default, or else 1."
+        },
+        "ascii": {
+          "name": "ASCII",
+          "description": "On: 16 ASCII characters per line. Off: 8 characters of any kind. Left out: the display's default, or else ASCII when the text allows it."
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "connection_status": {
+        "state": {
+          "connected": "Verbonden",
+          "license_refused": "Geweigerd: licentie of bezet",
+          "refused": "Geweigerd door centrale",
+          "unreachable": "Onbereikbaar"
+        }
+      }
+    }
+  }
+}

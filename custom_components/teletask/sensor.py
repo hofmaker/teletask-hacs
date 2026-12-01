@@ -26,7 +26,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .client import FunctionCode
 from .const import DOMAIN
 from .entity import TeletaskCentralStatusEntity, TeletaskEntity
-from .hub import TeletaskHub
+from .hub import CONNECTION_STATUSES, TeletaskHub
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -83,8 +83,47 @@ async def async_setup_entry(
         TeletaskCentralClockOffsetSensor(hub),
         TeletaskCentralProjectSensor(hub),
         TeletaskCentralLastEventSensor(hub),
+        TeletaskCentralConnectionStatusSensor(hub),
     ]
     async_add_entities(entities)
+
+
+class TeletaskCentralConnectionStatusSensor(TeletaskCentralStatusEntity, SensorEntity):
+    """Why the control connection is up or down.
+
+    connected, license_refused (no DoIP licence, test period expired, or another
+    client already uses the only allowed connection), refused (another refusal code, e.g. the central is starting up)
+    or unreachable. The Connection binary sensor only says up or down; this one
+    says what to do about it, and can drive a notification automation.
+    """
+
+    _key = "connection_status"
+    _attr_name = "Connection status"
+    _attr_translation_key = "connection_status"
+    _attr_icon = "mdi:lan-check"
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = CONNECTION_STATUSES
+
+    _written: str | None = None
+
+    @property
+    def native_value(self) -> str:
+        return self._hub.connection_status
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        return {"last_error": self._hub.last_error}
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self._written = self._hub.connection_status
+
+    @callback
+    def _handle_status(self) -> None:
+        # The status signal also fires on every event; only write on a change.
+        if self._hub.connection_status != self._written:
+            self._written = self._hub.connection_status
+            self.async_write_ha_state()
 
 
 class TeletaskSensor(TeletaskEntity, SensorEntity):

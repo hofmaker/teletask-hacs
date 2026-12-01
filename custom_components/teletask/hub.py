@@ -51,6 +51,13 @@ from .webinfo import SERIAL_PATH, TIME_PATH, CentralInfo, parse_serial_page, par
 _LOGGER = logging.getLogger(__name__)
 
 RECONNECT_INTERVAL = 30  # seconds
+
+# Values of the central's "Connection status" sensor.
+STATUS_CONNECTED = "connected"
+STATUS_LICENSE_REFUSED = "license_refused"
+STATUS_REFUSED = "refused"
+STATUS_UNREACHABLE = "unreachable"
+CONNECTION_STATUSES = [STATUS_CONNECTED, STATUS_LICENSE_REFUSED, STATUS_REFUSED, STATUS_UNREACHABLE]
 OUTAGE_ISSUE_DELAY = timedelta(minutes=5)  # disconnected this long → Repairs entry
 
 
@@ -127,6 +134,8 @@ class TeletaskHub:
         self.outage_since: datetime | None = None
         self._reconnect_attempts = 0
         self._cancel_outage_issue: CALLBACK_TYPE | None = None
+        # Last failure reason that was logged/shown (connection_status value).
+        self._failure_status: str | None = None
         # True while (re)subscribing: the central then replays current states,
         # which event entities must not mistake for new presses.
         self.resyncing = False
@@ -163,8 +172,73 @@ class TeletaskHub:
                 self.host, self.port, self._client.last_error, RECONNECT_INTERVAL,
             )
             self._set_connected(False)
+            self._note_failure()
             self._schedule_reconnect()
         return True
+
+    @property
+    def connection_status(self) -> str:
+        """connected, license_refused, refused or unreachable."""
+        if self.connected:
+            return STATUS_CONNECTED
+        if self._client.license_refused:
+            return STATUS_LICENSE_REFUSED
+        if self._client.refusal_code is not None:
+            return STATUS_REFUSED
+        return STATUS_UNREACHABLE
+
+    @property
+    def last_error(self) -> str | None:
+        """Why the last connection attempt failed or the connection dropped."""
+        return None if self.connected else self._client.last_error
+
+    @property
+    def license_issue_id(self) -> str:
+        return f"license_refused_{self.central_id}"
+
+    @callback
+    def _note_failure(self) -> None:
+        """Log and show why the central can't be used, once per new reason.
+
+        A licence refusal gets its own Repairs entry right away: unlike a
+        network outage it won't go away by itself, the user has to act.
+        """
+        status = self.connection_status
+        if status == self._failure_status:
+            return
+        previous, self._failure_status = self._failure_status, status
+        if status == STATUS_LICENSE_REFUSED:
+            _LOGGER.warning(
+                "Teletask central at %s:%s refuses the connection (no free DoIP "
+                "connection): the DoIP licence (TDS15132) is missing or its 3-day test "
+                "period has expired, or another client (a second Home Assistant, "
+                "PROSOFT, the Teletask app) already uses the connection. Stop the other "
+                "client, or send the project with a (test) licence to the central from "
+                "PROSOFT; the integration reconnects by itself within %ss.",
+                self.host, self.port, RECONNECT_INTERVAL,
+            )
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                self.license_issue_id,
+                is_fixable=False,
+                severity=ir.IssueSeverity.ERROR,
+                translation_key="license_refused",
+                translation_placeholders={
+                    "central_id": self.central_id,
+                    "host": self.host,
+                    "port": str(self.port),
+                    "since": dt_util.as_local(dt_util.utcnow()).strftime("%Y-%m-%d %H:%M"),
+                },
+            )
+        elif previous is not None:
+            _LOGGER.warning(
+                "Teletask central at %s:%s still unavailable, now: %s",
+                self.host, self.port, self._client.last_error,
+            )
+        if status != STATUS_LICENSE_REFUSED:
+            ir.async_delete_issue(self.hass, DOMAIN, self.license_issue_id)
+        async_dispatcher_send(self.hass, self.status_signal)
 
     async def async_stop(self) -> None:
         if self._unsub_web:
@@ -176,6 +250,7 @@ class TeletaskHub:
         # removed entry must not leave a stale Repairs entry behind.
         self._cancel_outage_issue_timer()
         ir.async_delete_issue(self.hass, DOMAIN, self.outage_issue_id)
+        ir.async_delete_issue(self.hass, DOMAIN, self.license_issue_id)
         await self._client.disconnect()
 
     # ------------------------------------------------------------------
@@ -395,14 +470,18 @@ class TeletaskHub:
             self.host, self.port, _format_duration(duration), self._reconnect_attempts,
         )
         self.outage_since = None
+        self._failure_status = None
         self._cancel_outage_issue_timer()
         ir.async_delete_issue(self.hass, DOMAIN, self.outage_issue_id)
+        ir.async_delete_issue(self.hass, DOMAIN, self.license_issue_id)
 
     @callback
     def _create_outage_issue(self, _now: datetime) -> None:
         self._cancel_outage_issue = None
         if self.outage_since is None:
             return
+        if self.connection_status == STATUS_LICENSE_REFUSED:
+            return  # the licence entry already says what's wrong and what to do
         since = dt_util.as_local(self.outage_since)
         ir.async_create_issue(
             self.hass,
@@ -463,10 +542,11 @@ class TeletaskHub:
     def _on_disconnect(self) -> None:
         """Called by the client when the TCP connection is lost."""
         _LOGGER.warning(
-            "Lost connection to Teletask central at %s:%s — retrying every %ss",
-            self.host, self.port, RECONNECT_INTERVAL,
+            "Lost connection to Teletask central at %s:%s (%s) — retrying every %ss",
+            self.host, self.port, self._client.last_error, RECONNECT_INTERVAL,
         )
         self._set_connected(False)
+        self._note_failure()
         self._schedule_reconnect()
 
     # ------------------------------------------------------------------
@@ -694,20 +774,27 @@ class TeletaskHub:
         self._reconnect_task = self.hass.loop.create_task(self._reconnect_loop())
 
     async def _reconnect_loop(self) -> None:
+        # Keeps going until the connection is up AND survived the resubscribe.
+        # The connection can drop again during the resubscribe; the disconnect
+        # callback can't start a new loop then (this one is still running), so
+        # this loop must notice it and carry on, or nobody retries any more.
         while True:
             await asyncio.sleep(RECONNECT_INTERVAL)
             if self._client.connected:
                 return
             self._reconnect_attempts += 1
             self._client.clear_subscriptions()
-            connected = await self._client.connect()
-            if connected:
+            if await self._client.connect():
                 self._set_connected(True)
                 await self._subscribe_all()
-                return
-            # Only the start and end of an outage are logged at WARNING; the
-            # individual retries would otherwise add an error every 30 s.
+                if self._client.connected:
+                    return
+                _LOGGER.debug("Connection dropped during resubscribe, retrying")
+                continue
+            # Only the start and end of an outage, and a change of reason, are
+            # logged at WARNING; every retry would otherwise log every 30 s.
             _LOGGER.debug(
                 "Reconnect attempt %d to %s:%s failed: %s",
                 self._reconnect_attempts, self.host, self.port, self._client.last_error,
             )
+            self._note_failure()

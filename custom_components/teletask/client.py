@@ -105,10 +105,38 @@ CMD_SET             = 0x07
 CMD_GROUPGET        = 0x09  # batch state request; central replies with EVENT per output
 CMD_ACK             = 0x0A  # acknowledge byte sent by central after valid checksum
 CMD_KEEP_ALIVE      = 0x0B  # must be sent immediately after TCP connect
+CMD_REFUSED         = 0x0E  # central refuses the connection, then resets it (not in the docs)
 CMD_EVENT           = 0x10  # command byte used in all frames sent BY the central
 CMD_ACCESS_REPORT   = 0x14  # DoIP: badge access attempt
 CMD_SUBSCRIBE       = 0x22  # DoIP: per-device subscription
 CMD_SUBSCRIBE_GROUP = 0x23  # DoIP: subscription for a group of devices of one type
+
+# Refusal (0x0E) codes seen on a Palas (PROSOFT 5.0.272). Not documented by
+# Teletask; observed: [02 04 0E 00 14] once the 3-day DoIP test period after a
+# project download had passed, AND while another client already held the only
+# DoIP connection the (test) licence allows; [02 04 0E 03 17] while the central
+# was still starting up after a reboot. The central resets the socket right after.
+REFUSED_NO_LICENSE = 0x00
+REFUSED_STARTING   = 0x03
+
+# Seconds to wait for the central's answer (ACK or refusal) to the handshake.
+# A Palas ACKed after about 0.5 s and refused within 0.1 s.
+HANDSHAKE_TIMEOUT = 3.0
+
+
+def refusal_reason(code: int) -> str:
+    """Human-readable reason for a 0x0E refusal from the central."""
+    if code == REFUSED_NO_LICENSE:
+        return (
+            "refused by the central (code 0x0E 0x00): no free DoIP connection. "
+            "Either the DoIP licence (TDS15132) is missing or its 3-day test period "
+            "after the last project download has expired, or another client (a second "
+            "Home Assistant, PROSOFT, the Teletask app) already uses the connection"
+        )
+    if code == REFUSED_STARTING:
+        return "refused by the central (code 0x0E 0x03): the central is probably still starting up"
+    return f"refused by the central (code 0x0E 0x{code:02X})"
+
 
 STATE_OFF    = 0
 STATE_ON     = 255
@@ -463,54 +491,143 @@ class TeletaskClient:
         self._receive_task: asyncio.Task | None = None
         self._subscribed_components: list[tuple[int, int]] = []
         self.last_error: str | None = None  # reason of the last failed connect()
+        self.refusal_code: int | None = None  # code of the last 0x0E refusal, if any
 
     # ------------------------------------------------------------------
     # Connection
     # ------------------------------------------------------------------
 
     async def connect(self) -> bool:
+        """Open the connection and check that the central accepts it.
+
+        Returns True only when the central answered the handshake with an ACK
+        (or stayed silent, as some older centrals do). A refusal (0x0E), a
+        reset or a close right after connecting returns False, with the reason
+        in ``last_error`` and, for a refusal, the code in ``refusal_code``.
+        """
+        # A previous connection may still be half open (reset by the central,
+        # or left behind after a failed send). Close it first so it can't
+        # linger on the central or feed a stale receive loop.
+        await self._close_transport()
+        self.refusal_code = None
         try:
-            self._reader, self._writer = await asyncio.wait_for(
+            reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(self.host, self.port),
                 timeout=10,
             )
-            sock = self._writer.get_extra_info("socket")
-            if sock is not None:
-                try:
-                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                except OSError:
-                    pass
-            self._connected = True
-            _LOGGER.info("Connected to Teletask central at %s:%s", self.host, self.port)
-            # Send the mandatory handshake before the central times out and closes.
-            await self._handshake()
-            self._receive_task = asyncio.ensure_future(self._receive_loop())
-            self._keep_alive_task = asyncio.ensure_future(self._keep_alive_loop())
-            self.last_error = None
-            return True
         except (OSError, asyncio.TimeoutError) as exc:
-            # The hub decides what to log: it reports the first failure of an
-            # outage, not every 30-second retry.
-            self.last_error = str(exc) or type(exc).__name__
-            _LOGGER.debug("Failed to connect to Teletask central: %s", self.last_error)
-            return False
+            return self._connect_failed(str(exc) or type(exc).__name__)
 
-    async def _handshake(self) -> None:
-        """Send the initial KEEP_ALIVE packet required by the central."""
-        _LOGGER.debug("Sending KEEP_ALIVE handshake")
-        await self._send(self._build_keep_alive())
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+        self._reader, self._writer = reader, writer
+
+        # Send the mandatory handshake and wait for the central's verdict.
+        try:
+            _LOGGER.debug("TX KEEP_ALIVE   raw: %s (handshake)", self._build_keep_alive().hex(" "))
+            writer.write(self._build_keep_alive())
+            await writer.drain()
+            pending = await self._read_handshake_reply(reader)
+        except (OSError, asyncio.IncompleteReadError) as exc:
+            await self._close_transport()
+            return self._connect_failed(
+                f"connection closed by the central right after connecting ({exc or type(exc).__name__})"
+            )
+        if pending is None:
+            await self._close_transport()
+            return self._connect_failed(self.last_error or "refused by the central")
+
+        self._connected = True
+        self.last_error = None
+        _LOGGER.info("Connected to Teletask central at %s:%s", self.host, self.port)
+        self._receive_task = asyncio.ensure_future(self._receive_loop(reader, pending))
+        self._keep_alive_task = asyncio.ensure_future(self._keep_alive_loop())
+        if self._send_gap:
+            await asyncio.sleep(self._send_gap)
+        return True
+
+    def _connect_failed(self, reason: str) -> bool:
+        # The hub decides what to log: it reports the first failure of an
+        # outage, not every 30-second retry.
+        self.last_error = reason
+        _LOGGER.debug("Failed to connect to Teletask central: %s", reason)
+        return False
+
+    async def _read_handshake_reply(self, reader: asyncio.StreamReader) -> bytearray | None:
+        """Wait for the central's answer to the handshake KEEP_ALIVE.
+
+        Returns the bytes received after the ACK (handed to the receive loop),
+        an empty buffer when the central stays silent, or None when the central
+        refused or closed the connection (``last_error`` says why).
+        """
+        buf = bytearray()
+        deadline = asyncio.get_running_loop().time() + HANDSHAKE_TIMEOUT
+        while True:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                _LOGGER.debug("No reply to the handshake within %ss, continuing", HANDSHAKE_TIMEOUT)
+                return buf
+            try:
+                data = await asyncio.wait_for(reader.read(256), timeout=remaining)
+            except asyncio.TimeoutError:
+                continue
+            if not data:
+                if buf and self._take_refusal(buf):
+                    return None
+                self.last_error = "connection closed by the central right after connecting"
+                return None
+            _LOGGER.debug("RX raw (%d bytes): %s (handshake)", len(data), data.hex(" "))
+            buf.extend(data)
+            if buf[0] == CMD_ACK:
+                return buf[1:]
+            if self._take_refusal(buf):
+                return None
+            if buf[0] == TELETASK_STX and len(buf) >= 2 and len(buf) >= buf[1] + 1:
+                return buf  # a complete frame that isn't a refusal: accepted
+
+    def _take_refusal(self, buf: bytes | bytearray) -> bool:
+        """True (and last_error set) when buf starts with a 0x0E refusal frame."""
+        if len(buf) < 4 or buf[0] != TELETASK_STX or buf[2] != CMD_REFUSED:
+            return False
+        self._note_refusal(buf[3])
+        return True
+
+    def _note_refusal(self, code: int) -> None:
+        self.refusal_code = code
+        self.last_error = refusal_reason(code)
+        _LOGGER.debug("RX REFUSED code 0x%02X: %s", code, self.last_error)
+
+    @property
+    def license_refused(self) -> bool:
+        """Refused with code 0x00: no licence, test period over, or connection in use."""
+        return self.refusal_code == REFUSED_NO_LICENSE
 
     async def disconnect(self) -> None:
+        await self._close_transport()
+
+    async def _close_transport(self) -> None:
+        """Stop the background tasks and close the socket, without callbacks."""
         self._connected = False
-        for task in (self._keep_alive_task, self._receive_task):
-            if task and not task.done():
-                task.cancel()
-        if self._writer:
+        self._stop_tasks()
+        writer, self._writer, self._reader = self._writer, None, None
+        if writer is not None:
             try:
-                self._writer.close()
-                await self._writer.wait_closed()
-            except Exception:
+                writer.close()
+                await asyncio.wait_for(writer.wait_closed(), timeout=2)
+            except Exception:  # already reset or closed
                 pass
+
+    def _stop_tasks(self) -> None:
+        current = asyncio.current_task()
+        for task in (self._keep_alive_task, self._receive_task):
+            if task is not None and task is not current and not task.done():
+                task.cancel()
+        self._keep_alive_task = None
+        self._receive_task = None
 
     @property
     def connected(self) -> bool:
@@ -652,7 +769,7 @@ class TeletaskClient:
             CMD_EVENT: "EVENT", CMD_ACK: "ACK",
             CMD_DISPLAY_MESSAGE: "DISPLAYMSG", CMD_SUBSCRIBE: "SUBSCRIBE",
             CMD_SUBSCRIBE_GROUP: "SUBSCRIBE_GROUP",
-            CMD_ACCESS_REPORT: "ACCESS",
+            CMD_ACCESS_REPORT: "ACCESS", CMD_REFUSED: "REFUSED",
         }.get(cmd, f"0x{cmd:02X}")
 
     @staticmethod
@@ -681,7 +798,10 @@ class TeletaskClient:
 
     async def _send(self, data: bytes) -> None:
         if not self._connected or self._writer is None:
-            _LOGGER.warning("Cannot send: not connected")
+            # Not a warning: while the central is unreachable every entity
+            # update would log this, thousands of times. The hub already
+            # warns once when the connection is lost.
+            _LOGGER.debug("Cannot send %s: not connected", self._describe_tx(data))
             return
         async with self._send_lock:
             if not self._connected or self._writer is None:
@@ -693,22 +813,31 @@ class TeletaskClient:
                 if self._send_gap:
                     await asyncio.sleep(self._send_gap)
             except (OSError, ConnectionResetError) as exc:
-                _LOGGER.error("Send failed: %s", exc)
-                self._handle_disconnect()
+                _LOGGER.debug("Send failed: %s", exc)
+                self._handle_disconnect(f"send failed: {exc}")
 
     # ------------------------------------------------------------------
     # Receiving
     # ------------------------------------------------------------------
 
-    async def _receive_loop(self) -> None:
-        buffer = bytearray()
-        while self._connected and self._reader:
+    async def _receive_loop(
+        self, reader: asyncio.StreamReader, pending: bytes | bytearray = b""
+    ) -> None:
+        buffer = bytearray(pending)
+        reason = "connection closed by the central"
+        handle_pending = bool(buffer)  # first handle what arrived with the handshake
+        # Stop when this connection is replaced: a stale loop must never read
+        # from (or report the loss of) a newer connection.
+        while self._connected and reader is self._reader:
             try:
-                data = await asyncio.wait_for(self._reader.read(256), timeout=60)
-                if not data:
-                    _LOGGER.warning("Teletask central closed the connection")
-                    break
-                _LOGGER.debug("RX raw (%d bytes): %s", len(data), data.hex(" "))
+                if handle_pending:
+                    handle_pending = False
+                    data = b""
+                else:
+                    data = await asyncio.wait_for(reader.read(256), timeout=60)
+                    if not data:
+                        break
+                    _LOGGER.debug("RX raw (%d bytes): %s", len(data), data.hex(" "))
                 buffer.extend(data)
                 while buffer:
                     if buffer[0] == CMD_ACK:
@@ -730,20 +859,35 @@ class TeletaskClient:
                             self._event_callback(event)
                         except Exception as exc:
                             _LOGGER.exception("Event callback error: %s", exc)
+                if self.refusal_code is not None:
+                    reason = self.last_error or reason
+                    break
             except asyncio.TimeoutError:
                 continue
             except (OSError, ConnectionResetError) as exc:
-                _LOGGER.error("Connection lost: %s", exc)
+                reason = f"connection lost: {exc}"
                 break
             except asyncio.CancelledError:
                 return
-        self._handle_disconnect()
+        if reader is self._reader:
+            self._handle_disconnect(reason)
 
-    def _handle_disconnect(self) -> None:
-        """Mark disconnected and notify hub so it can schedule a reconnect."""
+    def _handle_disconnect(self, reason: str) -> None:
+        """Close this connection and notify the hub so it schedules a reconnect."""
         if not self._connected:
             return  # already handled
         self._connected = False
+        if self.refusal_code is None:
+            self.last_error = reason
+        # Close the socket and stop the keep-alive now: a connection the
+        # central has dropped must not stay half open on our side.
+        self._stop_tasks()
+        writer, self._writer, self._reader = self._writer, None, None
+        if writer is not None:
+            try:
+                writer.close()
+            except Exception:
+                pass
         if self._disconnect_callback:
             self._disconnect_callback()
 
@@ -772,6 +916,10 @@ class TeletaskClient:
                 frame.hex(" "), expected_cs, frame[-1],
             )
             return None, 1
+
+        if frame[2] == CMD_REFUSED and len(frame) >= 5:
+            self._note_refusal(frame[3])
+            return None, total
 
         event = self._decode_frame(frame)
         if event is None and len(frame) >= 3:

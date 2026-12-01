@@ -111,7 +111,7 @@ async def test_disconnect_callback_fires():
     client = _make_client(on_disconnect=lambda: fired.set())
     await client.connect()
     # _handle_disconnect checks the flag itself — call it directly without pre-clearing.
-    client._handle_disconnect()
+    client._handle_disconnect("test")
 
     assert fired.is_set()
     await client.disconnect()

@@ -9,6 +9,28 @@
   deprecated `0x03`, and `INPUT`, `DISPLAYMESSAGE` and `TEMPERATURECONTROL` are
   skipped with a warning. Not yet tested against a real PALAS. Default is `G2`,
   so existing setups behave exactly as before.
+- **Refused connections are recognised.** A PALAS answers the handshake with
+  `02 04 0E 00 14` and resets the socket when there is no free DoIP connection:
+  no TDS15132 licence, the 3-day test period after a project download has
+  expired, or another client already holds the connection. `connect()` now waits
+  for the central's answer to the handshake and fails with that reason instead
+  of reporting "Reconnected" and then "Connection reset by peer". A Repairs entry
+  explains the two causes and the fix right away, and a new diagnostic sensor
+  **Connection status** (`connected`, `license_refused`, `refused`,
+  `unreachable`) shows it on the central device.
+
+### Fixed
+- **Reconnecting stopped for good** when the connection dropped again during the
+  resubscribe after a reconnect: the retry loop ended and nothing started a new
+  one. The loop now keeps going until the connection survives the resubscribe.
+- **Dropped connections stayed half open.** A failed send or a reset marked the
+  client disconnected but left the socket and keep-alive running; the next
+  connect opened a second socket and the old receive loop read from it. A drop
+  now closes the socket and stops its tasks, and every connect closes any
+  previous socket first.
+- **Log flood while disconnected.** "Cannot send: not connected" (thousands of
+  warnings) is now a debug message; the hub logs one warning per outage, with
+  the reason, and one more only when the reason changes.
 
 ## [1.8.1] — 2026-11-14
 

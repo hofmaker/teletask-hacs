@@ -717,6 +717,8 @@ class TestOutageRepairs:
         self.hub = _make_real_hub()
         self.hub._client = MagicMock()
         self.hub._client.last_error = "[Errno 113] No route to host"
+        self.hub._client.refusal_code = None
+        self.hub._client.license_refused = False
 
     def teardown_method(self):
         _mod_util.dt.utcnow.return_value = datetime(2026, 1, 1, tzinfo=_tz.utc)
@@ -762,7 +764,7 @@ class TestOutageRepairs:
         _mod_util.dt.utcnow.return_value = T0 + _td(minutes=12, seconds=5)
         with caplog.at_level(_logging.WARNING):
             self.hub._set_connected(True)
-        _mod_issue_registry.async_delete_issue.assert_called_with(
+        _mod_issue_registry.async_delete_issue.assert_any_call(
             self.hub.hass, "teletask", "central_unreachable_home"
         )
         assert "after 12m 5s (24 reconnect attempts)" in caplog.text
@@ -786,7 +788,7 @@ class TestOutageRepairs:
         self.hub._set_connected(False)
         await self.hub.async_stop()
         self.cancel.assert_called_once()
-        _mod_issue_registry.async_delete_issue.assert_called_with(
+        _mod_issue_registry.async_delete_issue.assert_any_call(
             self.hub.hass, "teletask", "central_unreachable_home"
         )
 
@@ -805,7 +807,13 @@ class TestOutageRepairs:
         monkeypatch.setattr(_hub_mod, "RECONNECT_INTERVAL", 0)
         self.hub._set_connected(False)
         self.hub._client.connected = False
-        self.hub._client.connect = AsyncMock(side_effect=[False, False, True])
+        results = [False, False, True]
+
+        async def connect():
+            self.hub._client.connected = results.pop(0)
+            return self.hub._client.connected
+
+        self.hub._client.connect = connect
         self.hub._subscribe_all = AsyncMock()
         with caplog.at_level(_logging.DEBUG, logger=_hub_mod._LOGGER.name):
             await self.hub._reconnect_loop()
@@ -849,3 +857,129 @@ class TestCentralLink:
         relay = {"function": 1, "number": 1, "description": "Garage", "function_name": "RELAY", "config": {}}
         entity = _entity_mod.TeletaskEntity(hub, relay)
         assert entity._attr_device_info["via_device_id"] == "central-device-id"
+
+
+# ---------------------------------------------------------------------------
+# Licence refusal (0x0E 0x00) and the reconnect loop
+# ---------------------------------------------------------------------------
+
+TeletaskCentralConnectionStatusSensor = _sensor_mod.TeletaskCentralConnectionStatusSensor
+
+
+class _FakeClient:
+    """Just enough of TeletaskClient for the hub's reconnect logic."""
+
+    def __init__(self, results):
+        self._results = list(results)  # connect() outcomes: True, False or "license"
+        self.connected = False
+        self.refusal_code = None
+        self.last_error = None
+        self.connects = 0
+
+    @property
+    def license_refused(self):
+        return self.refusal_code == 0
+
+    def clear_subscriptions(self):
+        pass
+
+    async def connect(self):
+        self.connects += 1
+        result = self._results.pop(0)
+        self.refusal_code = 0 if result == "license" else None
+        self.last_error = "refused: DoIP licence" if result == "license" else (
+            None if result is True else "[Errno 111] Connection refused")
+        self.connected = result is True
+        return self.connected
+
+    async def disconnect(self):
+        self.connected = False
+
+
+class TestLicenceRefusal:
+    def setup_method(self):
+        _mod_issue_registry.async_create_issue.reset_mock()
+        _mod_issue_registry.async_delete_issue.reset_mock()
+        _mod_event.async_call_later.reset_mock()
+        _mod_util.dt.utcnow.return_value = T0
+        self.hub = _make_real_hub()
+
+    def test_status_values(self):
+        self.hub._client = _FakeClient([])
+        assert self.hub.connection_status == "unreachable"
+        self.hub._client.refusal_code = 3
+        assert self.hub.connection_status == "refused"
+        self.hub._client.refusal_code = 0
+        assert self.hub.connection_status == "license_refused"
+        self.hub.connected = True
+        assert self.hub.connection_status == "connected"
+        assert self.hub.last_error is None
+
+    def test_licence_issue_right_away_and_logged_once(self, caplog):
+        self.hub._client = _FakeClient([])
+        self.hub._client.refusal_code = 0
+        with caplog.at_level(_logging.WARNING):
+            self.hub._note_failure()
+            self.hub._note_failure()   # same reason again: no second warning/issue
+        assert _mod_issue_registry.async_create_issue.call_count == 1
+        call = _mod_issue_registry.async_create_issue.call_args
+        assert call.args[1:] == ("teletask", "license_refused_home")
+        assert call.kwargs["translation_key"] == "license_refused"
+        assert caplog.text.count("no free DoIP connection") == 1
+
+    def test_no_generic_outage_issue_when_licence_is_the_reason(self):
+        self.hub._client = _FakeClient([])
+        self.hub._client.refusal_code = 0
+        self.hub._set_connected(False)
+        _mod_event.async_call_later.call_args.args[2](None)   # 5-minute timer fires
+        _mod_issue_registry.async_create_issue.assert_not_called()
+
+    async def test_reconnect_clears_licence_issue(self, monkeypatch):
+        monkeypatch.setattr(_hub_mod, "RECONNECT_INTERVAL", 0)
+        self.hub._client = _FakeClient(["license", True])
+        self.hub._subscribe_all = AsyncMock()
+        self.hub._set_connected(False)
+        await self.hub._reconnect_loop()
+        assert self.hub.connected is True
+        assert self.hub.connection_status == "connected"
+        _mod_issue_registry.async_create_issue.assert_called_once()
+        _mod_issue_registry.async_delete_issue.assert_any_call(
+            self.hub.hass, "teletask", "license_refused_home"
+        )
+
+    async def test_drop_during_resubscribe_keeps_retrying(self, monkeypatch):
+        """The bug of 01/12/2026: the loop ended and nobody retried any more."""
+        monkeypatch.setattr(_hub_mod, "RECONNECT_INTERVAL", 0)
+        client = _FakeClient([True, False, True])
+        self.hub._client = client
+
+        drops = [True]
+
+        async def subscribe():
+            if drops:
+                drops.pop()
+                client.connected = False   # reset by the central while subscribing
+
+        self.hub._subscribe_all = subscribe
+        await asyncio.wait_for(self.hub._reconnect_loop(), timeout=2)
+        assert client.connects == 3
+        assert client.connected is True
+
+
+class TestConnectionStatusSensor:
+    async def test_state_and_writes_only_on_change(self):
+        hub = _make_real_hub()
+        hub._client = _FakeClient([])
+        sensor = _status_entity(TeletaskCentralConnectionStatusSensor, hub)
+        assert sensor._attr_unique_id == "teletask_home_central_connection_status"
+        assert sensor.native_value == "unreachable"
+        await sensor.async_added_to_hass()
+        sensor._handle_status()
+        sensor.async_write_ha_state.assert_not_called()
+        hub._client.refusal_code = 0
+        hub._client.last_error = "refused: DoIP licence"
+        sensor._handle_status()
+        assert sensor.native_value == "license_refused"
+        assert sensor.extra_state_attributes == {"last_error": "refused: DoIP licence"}
+        sensor._handle_status()
+        assert sensor.async_write_ha_state.call_count == 1
