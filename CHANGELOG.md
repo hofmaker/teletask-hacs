@@ -20,6 +20,11 @@
   `unreachable`) shows it on the central device. It is not a diagnostic entity,
   so auto-generated dashboards show it in the central's area as a health check.
 
+- **Sensor types for meter values:** `POWER` (W), `ENERGY` (kWh, usable in the
+  Energy dashboard) and `CURRENT` (A), for example for the zones of a P1
+  interface (TDS12340BE): real-time use, total, quarter-hour and month peak and
+  the current per phase.
+
 ### Fixed
 - **Reconnecting stopped for good** when the connection dropped again during the
   resubscribe after a reconnect: the retry loop ended and nothing started a new

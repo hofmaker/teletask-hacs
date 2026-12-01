@@ -71,6 +71,9 @@ _mod_const.LIGHT_LUX = "lx"
 _mod_const.PERCENTAGE = "%"
 _mod_const.UnitOfTemperature = types.SimpleNamespace(CELSIUS="°C")
 _mod_const.UnitOfTime = types.SimpleNamespace(SECONDS="s")
+_mod_const.UnitOfPower = types.SimpleNamespace(WATT="W")
+_mod_const.UnitOfEnergy = types.SimpleNamespace(KILO_WATT_HOUR="kWh")
+_mod_const.UnitOfElectricCurrent = types.SimpleNamespace(AMPERE="A")
 
 from datetime import datetime, timezone as _tz
 _mod_util = types.ModuleType("homeassistant.util")
@@ -1074,3 +1077,24 @@ class TestReconnectCleanup:
         await asyncio.sleep(0)
         assert old.cancelled()
         assert client.last_error
+
+
+# ---------------------------------------------------------------------------
+# Meter sensor types (P1 interface): POWER, ENERGY, CURRENT
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(("sensor_type", "unit"), [("POWER", "W"), ("ENERGY", "kWh"), ("CURRENT", "A")])
+def test_meter_sensor_units(sensor_type, unit):
+    hub = _make_real_hub()
+    comp = {"function": 20, "number": 77, "description": "Verbruik", "function_name": "SENSOR",
+            "config": {"type": sensor_type}}
+    sensor = _sensor_mod.TeletaskSensor(hub, comp)
+    assert sensor._attr_native_unit_of_measurement == unit
+    assert sensor._sensor_type == sensor_type
+
+
+def test_meter_values_are_decoded_directly_on_g3():
+    import struct
+    for sensor_type, value in (("POWER", 2443.0), ("ENERGY", 2.5), ("CURRENT", 9.0)):
+        result = _client_mod.decode_sensor(sensor_type, struct.pack(">f", value), g3=True)
+        assert result["value"] == value

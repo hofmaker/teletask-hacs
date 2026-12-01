@@ -15,6 +15,9 @@ from homeassistant.const import (
     LIGHT_LUX,
     PERCENTAGE,
     EntityCategory,
+    UnitOfElectricCurrent,
+    UnitOfEnergy,
+    UnitOfPower,
     UnitOfTemperature,
     UnitOfTime,
 )
@@ -56,6 +59,25 @@ _SENSOR_TYPE_MAP = {
         "device_class": None,
         "state_class": SensorStateClass.MEASUREMENT,
         "unit": None,
+    },
+    # Meter values, e.g. from the P1 interface (TDS12340BE) of a digital meter.
+    # A G3 central reports them directly as floats in these units.
+    "POWER": {
+        "device_class": SensorDeviceClass.POWER,
+        "state_class": SensorStateClass.MEASUREMENT,
+        "unit": UnitOfPower.WATT,
+    },
+    "ENERGY": {
+        # TOTAL_INCREASING: usable in the Energy dashboard; a reset to a lower
+        # value is treated as a new meter cycle, not as negative use.
+        "device_class": SensorDeviceClass.ENERGY,
+        "state_class": SensorStateClass.TOTAL_INCREASING,
+        "unit": UnitOfEnergy.KILO_WATT_HOUR,
+    },
+    "CURRENT": {
+        "device_class": SensorDeviceClass.CURRENT,
+        "state_class": SensorStateClass.MEASUREMENT,
+        "unit": UnitOfElectricCurrent.AMPERE,
     },
     "TEMPERATURECONTROL": {
         "device_class": SensorDeviceClass.TEMPERATURE,
