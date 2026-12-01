@@ -281,7 +281,7 @@ _KEY_ORDER = (
     "gas_type", "gas_min", "gas_max", "pulses_per_unit", "total_unit_of_measurement",
     "hvac_modes", "fan", "tilt", "sun_protection", "sources",
     "bus_numbers", "address_numbers", "message_type", "message_beeps", "ascii",
-    "device_class", "invert",
+    "device_class", "invert", "device",
 )
 _INT_FIELDS = ("number", "pulse_ms", "message_beeps")
 # Editor selects return text; these keys are stored as JSON booleans.

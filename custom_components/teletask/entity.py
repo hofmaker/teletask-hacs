@@ -17,6 +17,12 @@ _LOGGER = logging.getLogger(__name__)
 _SUPPORTS_VIA_DEVICE_ID = "via_device_id" in getattr(dr.DeviceInfo, "__annotations__", {})
 
 
+def group_device_identifier(central_id: str, name: str) -> str:
+    """Device identifier for components bundled with "device" in config.json."""
+    slug = "".join(c if c.isalnum() else "_" for c in name.strip().lower()).strip("_")
+    return f"{central_id}_device_{slug}"
+
+
 def central_link(hub: TeletaskHub) -> dict:
     """Device-info keys that show a component device as "Connected via" the central.
 
@@ -73,13 +79,25 @@ class TeletaskEntity(FollowsConnection, Entity):
 
         self._attr_unique_id = f"teletask_{central_id}_{fn}_{num}"
         self._attr_name = self._description
-        device_info = {
-            "identifiers": {(DOMAIN, f"{central_id}_{fn}_{num}")},
-            "name": self._description,
-            "manufacturer": "Teletask",
-            "model": component.get("function_name", "Component"),
-            **central_link(hub),
-        }
+        # "device" in config.json bundles components under one device, e.g. the
+        # seven zones of a P1 meter; otherwise every component is its own device.
+        group = str((component.get("config") or {}).get("device") or "").strip()
+        if group:
+            device_info = {
+                "identifiers": {(DOMAIN, group_device_identifier(central_id, group))},
+                "name": group,
+                "manufacturer": "Teletask",
+                "model": "Group",
+                **central_link(hub),
+            }
+        else:
+            device_info = {
+                "identifiers": {(DOMAIN, f"{central_id}_{fn}_{num}")},
+                "name": self._description,
+                "manufacturer": "Teletask",
+                "model": component.get("function_name", "Component"),
+                **central_link(hub),
+            }
         if area := component.get("area"):
             device_info["suggested_area"] = area
         self._attr_device_info = device_info

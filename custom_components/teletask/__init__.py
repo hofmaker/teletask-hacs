@@ -175,3 +175,21 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hub: TeletaskHub = hass.data[DOMAIN].pop(entry.entry_id)
         await hub.async_stop()
     return unload_ok
+
+
+async def async_remove_config_entry_device(
+    hass: HomeAssistant, entry: ConfigEntry, device: dr.DeviceEntry
+) -> bool:
+    """Allow deleting a Teletask device that no component in config.json uses.
+
+    Removing a component from config.json, or moving it to a "device" group,
+    leaves its old device behind. The central itself and devices still in use
+    can't be deleted.
+    """
+    hub: TeletaskHub | None = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if hub is None:
+        return False
+    return not any(
+        domain == DOMAIN and ident in hub.device_identifiers_in_use()
+        for domain, ident in device.identifiers
+    )

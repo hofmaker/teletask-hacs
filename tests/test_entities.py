@@ -1136,3 +1136,25 @@ def test_digital_input_contact_with_invert():
     assert sensor.is_on is False             # door closed
     sensor._state_dict = {"state": "OFF"}
     assert sensor.is_on is True
+
+
+# ---------------------------------------------------------------------------
+# "device" in config.json: several components under one device
+# ---------------------------------------------------------------------------
+
+def test_components_with_device_share_one_device():
+    hub = _make_real_hub()
+    comps = [{"function": 20, "number": n, "description": d, "function_name": "SENSOR",
+              "config": {"type": "POWER", "device": "P1-meter"}} for n, d in ((77, "Verbruik nu"), (79, "Kwartierpiek"))]
+    infos = [_sensor_mod.TeletaskSensor(hub, c)._attr_device_info for c in comps]
+    assert infos[0]["identifiers"] == infos[1]["identifiers"] == {("teletask", "home_device_p1_meter")}
+    assert infos[0]["name"] == "P1-meter"
+
+
+def test_device_identifiers_in_use():
+    hub = _make_real_hub()
+    hub._components = {
+        (20, 77): {"config": {"device": "P1-meter"}},
+        (2, 5): {"config": {}},
+    }
+    assert hub.device_identifiers_in_use() == {"home", "home_device_p1_meter", "home_2_5"}

@@ -803,6 +803,19 @@ class TeletaskHub:
     def reconnect_attempts(self) -> int:
         return self._reconnect_attempts
 
+    def device_identifiers_in_use(self) -> set[str]:
+        """Identifiers of the central and of every device a component uses."""
+        from .entity import group_device_identifier  # entity imports hub
+
+        used = {self.central_id}
+        for (fn, number), comp in self._components.items():
+            group = str((comp.get("config") or {}).get("device") or "").strip()
+            if group:
+                used.add(group_device_identifier(self.central_id, group))
+            else:
+                used.add(f"{self.central_id}_{fn}_{number}")
+        return used
+
     def get_components_by_function(self, function: int) -> list[dict]:
         return [c for (fn, _), c in self._components.items() if fn == function]
 

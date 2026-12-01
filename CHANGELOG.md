@@ -30,6 +30,12 @@
   example a door or window contact the central keeps in a flag. Optional
   `"device_class"` (door, window, opening, ...) and `"invert": true` when the
   flag is on for closed.
+- **Bundle components under one device.** `"device": "P1-meter"` on several
+  components puts them under one device instead of one device each, e.g. the
+  zones of a P1 meter or a set of status flags.
+- **Unused devices can be deleted.** A Teletask device that no component in
+  `config.json` uses any more (removed, or moved to a `"device"` group) can be
+  deleted from its device page. The central and devices in use can't.
 - **Digital inputs as door and window contacts.** DoIP digital inputs accept the
   same `"device_class"` and `"invert"` options.
 
