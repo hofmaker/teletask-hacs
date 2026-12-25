@@ -43,6 +43,7 @@ from .client import (
     celsius_to_preset_byte,
     celsius_to_short,
     decode_sensor,
+    G3_FLAG_CENTRAL_ID,
     G3_TEMPERATURE_OFFSET,
     G3_UNSUPPORTED_FUNCTIONS,
     display_line_length,
@@ -125,6 +126,7 @@ class TeletaskHub:
         self._client = TeletaskClient(
             host, port, self._on_event, self._on_disconnect, send_checksum=not self.g3,
             send_gap=0.15 if self.g3 else 0.0,
+            flag_central_id=G3_FLAG_CENTRAL_ID if self.g3 else None,
         )
         self._reconnect_task: asyncio.Task | None = None
         self._unsub_web: Any = None

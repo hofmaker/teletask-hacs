@@ -302,3 +302,55 @@ def test_climate_g3_is_routed_by_function():
 
 def test_climate_g3_too_short():
     assert decode_climate_g3(b"\x00" * 8) is None
+
+
+# ---------------------------------------------------------------------------
+# Flags are addressed with central unit 0 (DoIP API 4.2)
+# ---------------------------------------------------------------------------
+
+def _sent_frames(client: TeletaskClient, function: int) -> list[bytes]:
+    """SET, GET, GROUPGET, 0x22 and 0x23 for a function, as sent."""
+    sent = [client._build_set(function, 22, STATE_ON), client._build_get(function, 22),
+            client._build_groupget(function, [22])]
+
+    async def record(frame, **_):
+        sent.append(frame)
+
+    client._send = record
+
+    async def scenario():
+        await client.subscribe_devices(function, [22])
+        await client.subscribe_devices(function, [1, 22])
+
+    asyncio.run(scenario())
+    return sent
+
+
+def _expected_frames(central: int, function: int) -> list[bytes]:
+    return [
+        bytes([0x02, 0x08, 0x07, central, function, 0, 22, 0xFF]),
+        bytes([0x02, 0x07, 0x06, central, function, 0, 22]),
+        bytes([0x02, 0x07, 0x09, central, function, 0, 22]),
+        bytes([0x02, 0x08, 0x22, central, function, 0, 22, 0xFF]),
+        bytes([0x02, 0x0A, 0x23, central, function, 0, 1, 0, 22, 0xFF]),
+    ]
+
+
+@pytest.mark.parametrize("function, central", [
+    (FunctionCode.FLAG, 0), (FunctionCode.RELAY, 1), (FunctionCode.LOCMOOD, 1),
+])
+def test_g3_only_flags_use_central_zero(function, central):
+    client = TeletaskClient("localhost", 55957, lambda _: None, send_checksum=False, flag_central_id=0)
+    assert _sent_frames(client, function) == _expected_frames(central, function)
+
+
+def test_g2_flags_keep_their_central_number():
+    assert _sent_frames(_client_no_checksum(), FunctionCode.FLAG) == _expected_frames(1, FunctionCode.FLAG)
+
+
+@pytest.mark.parametrize("central", [0, 1])
+def test_flag_report_is_read_whatever_central_it_names(central):
+    client = _client_no_checksum()
+    report = [0x02, 0x09, 0x10, central, 0x0F, 0, 22, 0, 0xFF]
+    event, _ = client._parse_frame(bytearray([*report, sum(report) & 0xFF]))
+    assert (event.function, event.number, event.state["state"]) == (FunctionCode.FLAG, 22, "ON")

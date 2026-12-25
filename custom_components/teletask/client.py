@@ -88,6 +88,8 @@ G3_UNSUPPORTED_FUNCTIONS = frozenset({FunctionCode.INPUT, FunctionCode.DISPLAYME
 SUBSCRIBE_GROUP_MAX = 100
 # Temperature sensors report Kelvin on G3: float - 273 = degrees Celsius.
 G3_TEMPERATURE_OFFSET = 273.0
+# A flag belongs to no central unit: "you must use number 0" (DoIP API 4.2).
+G3_FLAG_CENTRAL_ID = 0
 # Functions that only report through their own subscription, never on GET.
 REPORT_ONLY_FUNCTIONS = frozenset({FunctionCode.ACCESS})
 
@@ -522,6 +524,7 @@ class TeletaskClient:
         central_id: int = 1,
         send_checksum: bool = True,
         send_gap: float = 0.0,
+        flag_central_id: int | None = None,
     ) -> None:
         # G3 centrals (PROSOFT 5) no longer want the trailing checksum byte on
         # frames we send; with it they stay silent and close the connection.
@@ -534,6 +537,8 @@ class TeletaskClient:
         self.host = host
         self.port = port
         self._central_id = central_id
+        # Central number for flags, when it differs from central_id (G3 uses 0).
+        self._flag_central_id = flag_central_id
         self._event_callback = event_callback
         self._disconnect_callback = disconnect_callback
         self._reader: asyncio.StreamReader | None = None
@@ -714,7 +719,7 @@ class TeletaskClient:
     async def subscribe_device(self, function: int, number: int) -> None:
         """DoIP per-device subscription (0x22); needed for badge access reports."""
         await self._send(self._frame(bytes([
-            CMD_SUBSCRIBE, self._central_id, function,
+            CMD_SUBSCRIBE, self._central_for(function), function,
             (number >> 8) & 0xFF, number & 0xFF, STATE_ON,
         ])))
 
@@ -729,7 +734,7 @@ class TeletaskClient:
             if len(chunk) == 1:
                 await self.subscribe_device(function, chunk[0])
                 continue
-            payload = bytes([CMD_SUBSCRIBE_GROUP, self._central_id, function])
+            payload = bytes([CMD_SUBSCRIBE_GROUP, self._central_for(function), function])
             for number in chunk:
                 payload += bytes([(number >> 8) & 0xFF, number & 0xFF])
             payload += bytes([STATE_ON])
@@ -755,13 +760,19 @@ class TeletaskClient:
     # Framing
     # ------------------------------------------------------------------
 
+    def _central_for(self, function: int) -> int:
+        """Central number to address a device of this type with."""
+        if function == FunctionCode.FLAG and self._flag_central_id is not None:
+            return self._flag_central_id
+        return self._central_id
+
     def _build_keep_alive(self) -> bytes:
         # KEEP_ALIVE has no parameters — LENGTH=3 means just [CMD_KEEP_ALIVE].
         payload = bytes([CMD_KEEP_ALIVE])
         return self._frame(payload)
 
     def _build_set(self, function: int, number: int, param1: int, *data: int | None) -> bytes:
-        payload = bytes([CMD_SET, self._central_id, function, (number >> 8) & 0xFF, number & 0xFF, param1])
+        payload = bytes([CMD_SET, self._central_for(function), function, (number >> 8) & 0xFF, number & 0xFF, param1])
         payload += bytes(d & 0xFF for d in data if d is not None)
         return self._frame(payload)
 
@@ -787,7 +798,7 @@ class TeletaskClient:
         return self._frame(payload)
 
     def _build_get(self, function: int, number: int) -> bytes:
-        payload = bytes([CMD_GET, self._central_id, function, (number >> 8) & 0xFF, number & 0xFF])
+        payload = bytes([CMD_GET, self._central_for(function), function, (number >> 8) & 0xFF, number & 0xFF])
         return self._frame(payload)
 
     def _build_log(self, function: int) -> bytes:
@@ -797,7 +808,7 @@ class TeletaskClient:
         return self._frame(payload)
 
     def _build_groupget(self, function: int, numbers: list[int]) -> bytes:
-        payload = bytes([CMD_GROUPGET, self._central_id, function])
+        payload = bytes([CMD_GROUPGET, self._central_for(function), function])
         for n in numbers:
             payload += bytes([(n >> 8) & 0xFF, n & 0xFF])
         return self._frame(payload)

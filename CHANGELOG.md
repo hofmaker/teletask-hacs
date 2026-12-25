@@ -9,6 +9,8 @@
   deprecated `0x03`, and `INPUT`, `DISPLAYMESSAGE` and `TEMPERATURECONTROL` are
   skipped with a warning. Not yet tested against a real PALAS. Default is `G2`,
   so existing setups behave exactly as before.
+- **Flags on G3 centrals use central number 0**, as the DoIP API (4.2) requires.
+  They were addressed with central 1, and a PALAS never reported their state.
 - **Refused connections are recognised.** A PALAS answers the handshake with
   `02 04 0E 00 14` and resets the socket when there is no free DoIP connection:
   no TDS15132 licence, the 3-day test period after a project download has

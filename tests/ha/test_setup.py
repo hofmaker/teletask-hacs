@@ -324,7 +324,7 @@ async def test_diagnostics(hass: HomeAssistant, central) -> None:
     await asyncio.sleep(0.2)
     diag = await async_get_config_entry_diagnostics(hass, entry)
     assert diag["connection"]["connected"] is False
-    assert diag["connection"]["last_error"] == "connection closed by the central unit"
+    assert diag["connection"]["last_error"] == "connection closed by the central"
     assert diag["connection"]["outage_since"] is not None
 
 
