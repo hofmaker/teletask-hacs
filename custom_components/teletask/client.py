@@ -142,6 +142,13 @@ def refusal_reason(code: int) -> str:
     return f"refused by the central (code 0x0E 0x{code:02X})"
 
 
+# How long to wait for the acknowledge of a LOG or keep-alive (jeletask: 2 s).
+# Longer here: a Palas took 0.5 s for the handshake, and a needless reconnect
+# can be refused when the licence allows one connection.
+ACK_TIMEOUT = 5.0
+KEEP_ALIVE_INTERVAL = 60  # seconds; the central closes an idle socket after some minutes
+
+
 STATE_OFF    = 0
 STATE_ON     = 255
 STATE_TOGGLE = 103
@@ -212,6 +219,9 @@ class TeletaskEvent:
     number: int
     state: dict[str, Any]
     raw: bytes = b""  # state bytes as received, for type-dependent decoding (sensors)
+    # The central answered a state request without a state: it has no such
+    # component (wrong number, or a function it doesn't know). state is {}.
+    not_found: bool = False
 
 
 # ----------------------------------------------------------------------
@@ -512,6 +522,10 @@ class TeletaskNotConnectedError(Exception):
     """A command could not be sent because the central is not connected."""
 
 
+class TeletaskNoAckError(TeletaskNotConnectedError):
+    """The central did not acknowledge a frame; the connection was dropped."""
+
+
 class TeletaskClient:
     """Async TCP client for the Teletask binary protocol."""
 
@@ -547,6 +561,12 @@ class TeletaskClient:
         self._keep_alive_task: asyncio.Task | None = None
         self._receive_task: asyncio.Task | None = None
         self._subscribed_components: list[tuple[int, int]] = []
+        # (function, number) we asked the state of: a reply without a state
+        # for one of these means the central has no such component.
+        self._requested: set[tuple[int, int]] = set()
+        # The frame that waits for its acknowledge; _send_lock keeps other
+        # frames off the wire meanwhile.
+        self._ack_waiter: asyncio.Future[None] | None = None
         self.last_error: str | None = None  # why the last connect failed or the connection dropped
         self.refusal_code: int | None = None  # code of the last 0x0E refusal, if any
 
@@ -557,9 +577,9 @@ class TeletaskClient:
     async def connect(self) -> bool:
         """Open the connection and check that the central accepts it.
 
-        Returns True only when the central answered the handshake with an ACK
-        (or stayed silent, as some older centrals do). A refusal (0x0E), a
-        reset or a close right after connecting returns False, with the reason
+        Returns True only when the central answered the handshake with an ACK.
+        A refusal (0x0E), silence, a reset or a close right after connecting
+        returns False, with the reason
         in ``last_error`` and, for a refusal, the code in ``refusal_code``.
         """
         # A previous connection may still be half open (reset by the central,
@@ -618,16 +638,17 @@ class TeletaskClient:
         """Wait for the central's answer to the handshake KEEP_ALIVE.
 
         Returns the bytes received after the ACK (handed to the receive loop),
-        an empty buffer when the central stays silent, or None when the central
-        refused or closed the connection (``last_error`` says why).
+        or None when the central refused or closed the connection or stayed
+        silent (``last_error`` says why).
         """
         buf = bytearray()
         deadline = asyncio.get_running_loop().time() + HANDSHAKE_TIMEOUT
         while True:
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
-                _LOGGER.debug("No reply to the handshake within %ss, continuing", HANDSHAKE_TIMEOUT)
-                return buf
+                # Every frame is acknowledged, so this central isn't usable.
+                self.last_error = "no acknowledge for KEEP_ALIVE"
+                return None
             try:
                 data = await asyncio.wait_for(reader.read(256), timeout=remaining)
             except asyncio.TimeoutError:
@@ -669,6 +690,7 @@ class TeletaskClient:
     async def _close_transport(self) -> None:
         """Stop the background tasks and close the socket, without callbacks."""
         self._connected = False
+        self._fail_ack_waiter()
         self._stop_tasks()
         writer, self._writer, self._reader = self._writer, None, None
         if writer is not None:
@@ -741,14 +763,23 @@ class TeletaskClient:
             await self._send(self._frame(payload))
 
     async def get_state(self, function: int, number: int) -> None:
+        self._requested.add((function, number))
         await self._send(self._build_get(function, number))
 
     async def groupget(self, function: int, number: int) -> None:
+        self._requested.add((function, number))
         await self._send(self._build_groupget(function, [number]))
 
     async def log_subscribe(self, function: int) -> None:
-        """Subscribe for push events for ALL components of a function type."""
-        await self._send(self._build_log(function))
+        """Subscribe for push events for ALL components of a function type.
+
+        The central only reports changes after this, so a LOG it doesn't
+        acknowledge leaves us deaf for the whole function type while the
+        connection looks fine. Without an acknowledge the connection is
+        dropped (TeletaskNoAckError) and the hub reconnects and subscribes
+        again.
+        """
+        await self._send(self._build_log(function), ack=True)
 
     def clear_subscriptions(self) -> None:
         self._subscribed_components.clear()
@@ -862,14 +893,20 @@ class TeletaskClient:
             return f"{name} {self._fn_name(fn)}"
         return f"{name} {data.hex(' ')}"
 
-    async def _send(self, data: bytes, *, strict: bool = False) -> None:
+    async def _send(self, data: bytes, *, strict: bool = False, ack: bool = False) -> None:
         """Write a frame to the central.
 
         With ``strict`` (commands a user asked for) a frame that can't be sent
         raises TeletaskNotConnectedError, so the caller can report it instead
-        of pretending it worked. Background traffic (subscriptions, state
-        requests, keep-alives) only logs.
+        of pretending it worked. Background traffic (state requests) only logs.
+
+        With ``ack`` (LOG and keep-alive, implies strict) the central must
+        acknowledge the frame within ACK_TIMEOUT. The protocol guarantees an
+        acknowledge for every frame with a valid checksum, so a missing one
+        means the connection no longer works: it is dropped, which makes the
+        hub reconnect, and TeletaskNoAckError is raised.
         """
+        strict = strict or ack
         if not self._connected or self._writer is None:
             if strict:
                 raise TeletaskNotConnectedError(self.last_error or "not connected")
@@ -884,16 +921,43 @@ class TeletaskClient:
                     raise TeletaskNotConnectedError(self.last_error or "not connected")
                 return
             _LOGGER.debug("TX %-10s  raw: %s", self._describe_tx(data), data.hex(" "))
+            if ack:
+                # Set before writing: the acknowledge can arrive during drain().
+                self._ack_waiter = asyncio.get_running_loop().create_future()
             try:
-                self._writer.write(data)
-                await self._writer.drain()
+                try:
+                    self._writer.write(data)
+                    await self._writer.drain()
+                except (OSError, ConnectionResetError) as exc:
+                    _LOGGER.debug("Send failed: %s", exc)
+                    self._handle_disconnect(f"send failed: {str(exc) or type(exc).__name__}")
+                    if strict:
+                        raise TeletaskNotConnectedError(str(exc) or type(exc).__name__) from exc
+                    return
+                if ack:
+                    await self._wait_for_ack(data)
                 if self._send_gap:
                     await asyncio.sleep(self._send_gap)
-            except (OSError, ConnectionResetError) as exc:
-                _LOGGER.debug("Send failed: %s", exc)
-                self._handle_disconnect(f"send failed: {str(exc) or type(exc).__name__}")
-                if strict:
-                    raise TeletaskNotConnectedError(str(exc) or type(exc).__name__) from exc
+            finally:
+                waiter, self._ack_waiter = self._ack_waiter, None
+                if waiter is not None and waiter.done() and not waiter.cancelled():
+                    waiter.exception()  # read, so asyncio doesn't log it as lost
+
+    async def _wait_for_ack(self, data: bytes) -> None:
+        try:
+            await asyncio.wait_for(self._ack_waiter, ACK_TIMEOUT)
+        except asyncio.TimeoutError:
+            reason = f"no acknowledge for {self._describe_tx(data).strip()}"
+            # Not logged here: the hub reports the lost connection and why.
+            self._handle_disconnect(reason)
+            raise TeletaskNoAckError(reason) from None
+
+    def _fail_ack_waiter(self) -> None:
+        """A frame waiting for its acknowledge won't get one on a closed connection."""
+        if self._ack_waiter is not None and not self._ack_waiter.done():
+            self._ack_waiter.set_exception(
+                TeletaskNotConnectedError(self.last_error or "connection lost")
+            )
 
     # ------------------------------------------------------------------
     # Receiving
@@ -922,6 +986,8 @@ class TeletaskClient:
                     if buffer[0] == CMD_ACK:
                         _LOGGER.debug("RX ACK")
                         buffer = buffer[1:]
+                        if self._ack_waiter is not None and not self._ack_waiter.done():
+                            self._ack_waiter.set_result(None)
                         continue
                     event, consumed = self._parse_frame(buffer)
                     if consumed == 0:
@@ -958,6 +1024,7 @@ class TeletaskClient:
         self._connected = False
         if self.refusal_code is None:
             self.last_error = reason
+        self._fail_ack_waiter()
         # Close the socket and stop the keep-alive now: a connection the
         # central has dropped must not stay half open on our side.
         self._stop_tasks()
@@ -1028,6 +1095,16 @@ class TeletaskClient:
             # State bytes start at index 8 (after ERROR byte at [7]).
             state_bytes = bytes(frame[8:-1])
         elif command == CMD_GET:
+            if len(frame) == 8 and frame[3] == self._central_for(frame[4]):
+                # [STX, 07, 0x06, CID, FN, NUM_HI, NUM_LO, CS]: a PICOS sends a
+                # state request back like this, without a state, when it has
+                # no such component. A no-CID push has the same length, so it
+                # only counts as this when it names a component we asked for.
+                key = (frame[4], (frame[5] << 8) | frame[6])
+                if key in self._requested:
+                    return TeletaskEvent(
+                        function=key[0], number=key[1], state={}, not_found=True
+                    )
             # PICOS LOG push: [STX, LEN, 0x06, FN, NUM_HI, NUM_LO, STATE..., CS]
             # (PICOS omits the CID byte that MICROS+ includes)
             function = frame[3]
@@ -1146,8 +1223,16 @@ class TeletaskClient:
     # ------------------------------------------------------------------
 
     async def _keep_alive_loop(self) -> None:
-        """Send a KEEP_ALIVE every 60s to prevent the central from timing out."""
+        """Send a KEEP_ALIVE every 60s to prevent the central from timing out.
+
+        It must be acknowledged: that also notices a connection that still
+        looks open but no longer reaches the central.
+        """
         while self._connected:
-            await asyncio.sleep(60)
-            if self._connected:
-                await self._send(self._build_keep_alive())
+            await asyncio.sleep(KEEP_ALIVE_INTERVAL)
+            if not self._connected:
+                return
+            try:
+                await self._send(self._build_keep_alive(), ack=True)
+            except TeletaskNotConnectedError:
+                return  # the connection was dropped; the hub reconnects

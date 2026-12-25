@@ -46,12 +46,36 @@ PLATFORMS = [
 _FUNCTION_CODE_FIXES = ((52, 5), (62, 52))  # TIMEDFNC, then INPUT
 
 
-def _apply_log_level(entry: ConfigEntry) -> None:
-    debug = entry.options.get(CONF_DEBUG_LOG, entry.data.get(CONF_DEBUG_LOG, False))
-    level = logging.DEBUG if debug else logging.WARNING
-    for name in ("custom_components.teletask", "custom_components.teletask.client",
-                 "custom_components.teletask.hub", "custom_components.teletask.entity"):
-        logging.getLogger(name).setLevel(level)
+_LOGGERS = ("custom_components.teletask", "custom_components.teletask.client",
+            "custom_components.teletask.hub", "custom_components.teletask.entity")
+# Entries with the debug option on, and the logger levels from before it was
+# first turned on, restored when the last entry turns it off.
+_debug_entries: set[str] = set()
+_saved_levels: dict[str, int] = {}
+
+
+def _apply_log_level(entry: ConfigEntry, enabled: bool | None = None) -> None:
+    """Turn the TX/RX debug log on or off for one entry.
+
+    Only the option's own change touches the loggers: with the option off, the
+    levels are whatever Home Assistant set (its *Enable debug logging* button,
+    or ``logger:`` in configuration.yaml), never forced to WARNING.
+    """
+    if enabled is None:
+        enabled = entry.options.get(CONF_DEBUG_LOG, entry.data.get(CONF_DEBUG_LOG, False))
+    was_on = bool(_debug_entries)
+    if enabled:
+        _debug_entries.add(entry.entry_id)
+    else:
+        _debug_entries.discard(entry.entry_id)
+    if _debug_entries and not was_on:
+        _saved_levels.update({name: logging.getLogger(name).level for name in _LOGGERS})
+        for name in _LOGGERS:
+            logging.getLogger(name).setLevel(logging.DEBUG)
+    elif was_on and not _debug_entries:
+        for name, level in _saved_levels.items():
+            logging.getLogger(name).setLevel(level)
+        _saved_levels.clear()
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -172,6 +196,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
+        _apply_log_level(entry, False)
         hub: TeletaskHub = hass.data[DOMAIN].pop(entry.entry_id)
         await hub.async_stop()
     return unload_ok

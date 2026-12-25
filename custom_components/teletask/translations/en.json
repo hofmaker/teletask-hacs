@@ -68,7 +68,7 @@
           "debug_log": "Enable debug logging (TX/RX bytes)"
         },
         "data_description": {
-          "debug_log": "Logs every sent and received byte to the Home Assistant log at DEBUG level. Disable when not actively debugging."
+          "debug_log": "Logs every sent and received byte to the Home Assistant log at DEBUG level. Disable when not actively debugging. When off, Home Assistant's own log settings apply, including Enable debug logging on the integration page."
         }
       },
       "edit_components": {

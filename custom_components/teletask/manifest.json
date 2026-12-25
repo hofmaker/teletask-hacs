@@ -1,12 +1,14 @@
 {
   "domain": "teletask",
   "name": "Teletask",
+  "codeowners": [
+    "@claesmathias"
+  ],
+  "config_flow": true,
+  "dependencies": [],
   "documentation": "https://github.com/claesmathias/teletask-hacs",
+  "iot_class": "local_push",
   "issue_tracker": "https://github.com/claesmathias/teletask-hacs/issues",
   "requirements": [],
-  "dependencies": [],
-  "codeowners": ["@claesmathias"],
-  "version": "1.9.0",
-  "iot_class": "local_push",
-  "config_flow": true
+  "version": "1.9.5"
 }

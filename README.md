@@ -427,7 +427,40 @@ actions:
 
 > Before 1.8.0, `INPUT` used function code 62, which doesn't exist, so inputs never reported anything. Existing entities are moved to the right code when you update; their entity IDs stay the same.
 
-For a wired digital input on a DoIP central (HIGH/LOW), use `DIGITALINPUT` instead.
+**Wired inputs** on an input interface such as the TDS12117 (contacts, motion detectors) are `INPUT` too, also on a PICOS: the central reports *closed* when the contact closes and *open* when it opens, so the `binary_sensor` follows the contact. In the options this type is called *Inputs: push buttons and wired inputs*.
+
+- In PROSOFT, the input needs **Edge triggered**. If PROSOFT keeps unticking it, give the input a (dummy) flag function.
+- The `number` is not the terminal number on the module, nor PROSOFT's AUTOBUS notation. See below how to find it.
+
+`DIGITALINPUT` is a different function that only DoIP centrals have. On a PICOS or MICROS+ it stays unknown, and the log says so.
+
+#### Finding the number of an input or button
+
+PROSOFT names an input by its AUTOBUS number, its "I" address and the terminal or button (for example bus 1, `I01`, terminal 15). The central reports a single number instead, and PROSOFT doesn't show it. The debug log does:
+
+1. **Listen to inputs.** Add one `INPUT` entry with any number, for example `1`. The central only reports inputs once the integration has asked for them, and it does that only when the configuration has at least one `INPUT`. After that it reports every input, configured or not.
+2. **Turn on the RX/TX log.** **Configure → Settings → Enable debug logging (TX/RX bytes)**. This logs every frame sent to and received from the central.
+3. **Trigger the input**: walk past the detector, press the button, close the contact. Note the time.
+4. **Read the log.** Open **Settings → System → Logs → ⋮ → Show raw logs** (the default view hides debug lines), or download the full log. Look for lines like these at that time:
+
+   ```
+   RX raw (10 bytes): 02 09 10 01 34 00 23 00 02 75
+   RX EVENT  INPUT    #35   state={'state': 'CLOSED'}
+   STATE CHANGE  fn=52 num=35  None → {'state': 'CLOSED'}
+   ```
+
+   The number after `INPUT #` (or `num=`) is the one to configure. In the raw frame it's the two bytes after `34` (the input function, 52): `00 23` = 35. If the input also switches a light, the light's `RX EVENT RELAY` line comes a few milliseconds before or after it, which helps you tell several inputs apart.
+5. **Fix the config** with the numbers you found, and turn debug logging off again: it writes a lot.
+
+Seen on a PICOS (20 inputs of its own) with a TDS12117 at AUTOBUS 1, `I01`, and an AURUS-OLED at AUTOBUS 1, `I02`:
+
+| Input | Reported as |
+|---|---|
+| TDS12117 terminals 14, 15, 16 | 34, 35, 36: 20 + the terminal, counted on after the PICOS's own inputs |
+| AURUS-OLED top-left button | 4096 (`10 00` in the frame) |
+
+Digital inputs and touch-panel buttons are numbered differently, so check each kind in the log rather than counting.
+
 
 ---
 
@@ -827,6 +860,13 @@ Teletask Central Unit
 The integration maintains a **persistent TCP connection** and receives real-time push updates from the central unit whenever a component state changes — there is no polling. State is reflected in HA instantly.
 
 On disconnect, the integration automatically reconnects every **30 seconds** and re-subscribes to all components.
+
+The central acknowledges every frame it receives. The subscriptions (LOG) and
+the keep-alive sent every minute must be acknowledged within 2 seconds;
+otherwise the connection counts as broken and is replaced, so the integration
+can't stay connected while no longer receiving changes. The subscriptions are
+also sent again every 5 minutes, because the central drops them after a
+PROSOFT download without closing the connection.
 
 Outgoing commands (turn on/off, set brightness, etc.) use **optimistic updates**: the local state is updated immediately so the HA UI responds without waiting for a push confirmation from the central.
 

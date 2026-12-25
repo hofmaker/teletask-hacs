@@ -112,6 +112,7 @@ _mod_issue_registry.IssueSeverity = types.SimpleNamespace(ERROR="error")
 
 _mod_event = types.ModuleType("homeassistant.helpers.event")
 _mod_event.async_call_later = MagicMock()
+_mod_event.async_track_time_interval = MagicMock()
 
 _mod_config_entries = types.ModuleType("homeassistant.config_entries")
 _mod_config_entries.ConfigEntry = MagicMock
@@ -847,6 +848,37 @@ class TestOutageRepairs:
         assert self.hub.connected is True
         self.hub._subscribe_all.assert_awaited_once()
 
+    async def test_drop_during_resubscribe_keeps_retrying(self, monkeypatch):
+        """A connection lost while the reconnect subscribes must be retried.
+
+        The drop calls _on_disconnect from inside the reconnect task, so
+        _schedule_reconnect sees that task still running and does nothing:
+        the loop itself has to carry on, or the hub stays down for good.
+        """
+        monkeypatch.setattr(_hub_mod, "RECONNECT_INTERVAL", 0)
+        client = self.hub._client
+        client.connected = False
+        client.connect = AsyncMock(side_effect=lambda: setattr(client, "connected", True) or True)
+        subscribes = 0
+
+        async def subscribe_all():
+            nonlocal subscribes
+            subscribes += 1
+            if subscribes == 1:  # no acknowledge for a LOG: the client drops
+                client.connected = False
+                self.hub._on_disconnect()
+
+        self.hub._subscribe_all = subscribe_all
+        self.hub.hass.loop.create_task = MagicMock()
+        self.hub._set_connected(False)
+        self.hub._reconnect_task = asyncio.ensure_future(self.hub._reconnect_loop())
+        await asyncio.wait_for(self.hub._reconnect_task, 1)
+        self.hub.hass.loop.create_task.assert_not_called()  # the guard held
+        assert client.connect.await_count == 2
+        assert subscribes == 2
+        assert self.hub.connected is True
+        assert self.hub.outage_since is None
+
 
 @pytest.mark.parametrize(
     ("seconds", "text"),
@@ -1214,3 +1246,106 @@ async def test_climate_g3_target_is_sent_as_float_to_function_17():
     args = hub._set.await_args.args
     assert args[0] == 17 and args[1] == 17 and args[2] == 87
     assert bytes(args[3:]) == struct.pack(">f", 21.5 + 273.0)  # Kelvin, as a Palas expects
+
+
+def _subscribing_hub(components: dict) -> TeletaskHub:
+    hub = TeletaskHub(MagicMock(), "192.168.11.73", 55957, "home", {"componentsTypes": components})
+    hub._parse_config()
+    hub._client = MagicMock()
+    hub._client.connected = True
+    hub._client.log_subscribe = AsyncMock()
+    hub._client.subscribe_device = AsyncMock()
+    hub._client.groupget = AsyncMock()
+    return hub
+
+
+class TestLogSubscriptions:
+    COMPONENTS = {
+        "RELAY": [{"number": 1}, {"number": 2}],
+        "DIMMER": [{"number": 3}],
+    }
+
+    @pytest.fixture(autouse=True)
+    def _fast(self, monkeypatch):
+        monkeypatch.setattr(_hub_mod, "RESYNC_SETTLE_SECONDS", 0)
+
+    async def test_one_log_per_function_type(self):
+        hub = _subscribing_hub(self.COMPONENTS)
+        assert await hub._send_logs() is True
+        sent = [c.args[0] for c in hub._client.log_subscribe.call_args_list]
+        assert sent == [FunctionCode.RELAY, FunctionCode.DIMMER]
+
+    async def test_missing_acknowledge_stops_the_subscribe(self):
+        hub = _subscribing_hub(self.COMPONENTS)
+        hub._client.log_subscribe.side_effect = _client_mod.TeletaskNoAckError("no acknowledge for LOG RELAY")
+        await hub._subscribe_all()
+        # The client dropped the connection; the reconnect subscribes again.
+        hub._client.log_subscribe.assert_awaited_once()
+        hub._client.groupget.assert_not_awaited()
+        assert hub.resyncing is False
+
+    async def test_refresh_resends_logs_while_resyncing(self):
+        hub = _subscribing_hub(self.COMPONENTS)
+        seen: list[bool] = []
+        hub._client.log_subscribe.side_effect = lambda fn: seen.append(hub.resyncing)
+        await hub._refresh_logs()
+        assert seen == [True, True]  # replayed states aren't taken for presses
+        assert hub.resyncing is False
+        hub._client.groupget.assert_not_awaited()
+
+    async def test_refresh_skipped_while_disconnected_or_subscribing(self):
+        hub = _subscribing_hub(self.COMPONENTS)
+        hub._client.connected = False
+        await hub._refresh_logs()
+        hub._client.connected = True
+        hub.resyncing = True
+        await hub._refresh_logs()
+        hub._client.log_subscribe.assert_not_awaited()
+
+    async def test_refresh_is_scheduled_and_cancelled(self):
+        hub = _subscribing_hub(self.COMPONENTS)
+        hub.web_coordinator = MagicMock(async_refresh=AsyncMock())
+        hub._client.connect = AsyncMock(return_value=False)
+        hub._schedule_reconnect = MagicMock()
+        unsub = MagicMock()
+        _mod_event.async_track_time_interval.reset_mock()
+        _mod_event.async_track_time_interval.return_value = unsub
+        await hub.async_setup()
+        args = _mod_event.async_track_time_interval.call_args.args
+        assert args[1] == hub._refresh_logs
+        assert args[2] == _hub_mod.LOG_REFRESH_INTERVAL
+        hub._client.disconnect = AsyncMock()
+        await hub.async_stop()
+        unsub.assert_called_once()
+
+
+class TestComponentNotFound:
+    """The central answers a state request without a state: no such component."""
+
+    def _hub(self) -> TeletaskHub:
+        return _subscribing_hub({
+            "DIGITALINPUT": [{"number": 15, "description": "Detector"}],
+            "FLAG": [{"number": 4, "description": "Spotlight"}],
+        })
+
+    def _not_found(self, fn: int, number: int):
+        return _client_mod.TeletaskEvent(function=fn, number=number, state={}, not_found=True)
+
+    def test_warns_once_with_doip_hint(self, caplog):
+        hub = self._hub()
+        with caplog.at_level("WARNING"):
+            hub._on_event(self._not_found(FunctionCode.DIGITALINPUT, 15))
+            hub._on_event(self._not_found(FunctionCode.DIGITALINPUT, 15))
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == 1
+        assert 'no DIGITALINPUT 15 ("Detector")' in warnings[0]
+        assert "use INPUT" in warnings[0]
+        # Not stored as a state: the entity stays unknown.
+        assert hub._component_states[(FunctionCode.DIGITALINPUT, 15)] == {}
+
+    def test_classic_type_points_to_prosoft(self, caplog):
+        hub = self._hub()
+        with caplog.at_level("WARNING"):
+            hub._on_event(self._not_found(FunctionCode.FLAG, 4))
+        assert "Check the number in PROSOFT" in caplog.text
+        assert "DoIP" not in caplog.text

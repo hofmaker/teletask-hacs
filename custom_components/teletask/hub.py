@@ -16,7 +16,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
-from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -50,7 +50,7 @@ from .client import (
     display_targets,
     wrap_display_text,
 )
-from .const import DOMAIN, SIGNAL_HUB_CONNECTION, SIGNAL_HUB_STATUS, SIGNAL_STATE_UPDATED
+from .const import DOIP_ONLY_TYPES, DOMAIN, SIGNAL_HUB_CONNECTION, SIGNAL_HUB_STATUS, SIGNAL_STATE_UPDATED
 from .webinfo import SERIAL_PATH, TIME_PATH, CentralInfo, parse_serial_page, parse_time_page
 
 _LOGGER = logging.getLogger(__name__)
@@ -63,6 +63,12 @@ STATUS_LICENSE_REFUSED = "license_refused"
 STATUS_REFUSED = "refused"
 STATUS_UNREACHABLE = "unreachable"
 CONNECTION_STATUSES = [STATUS_CONNECTED, STATUS_LICENSE_REFUSED, STATUS_REFUSED, STATUS_UNREACHABLE]
+# The central closes every LOG channel after a PROSOFT download (TDS library
+# §3.5) without dropping the connection; sending the LOGs again reopens them.
+LOG_REFRESH_INTERVAL = timedelta(minutes=5)
+# How long a (re)subscribe keeps `resyncing` set after its last frame, so the
+# state replies that follow aren't taken for new presses.
+RESYNC_SETTLE_SECONDS = 1.5
 OUTAGE_ISSUE_DELAY = timedelta(minutes=5)  # disconnected this long → Repairs entry
 
 
@@ -129,9 +135,12 @@ class TeletaskHub:
             flag_central_id=G3_FLAG_CENTRAL_ID if self.g3 else None,
         )
         self._reconnect_task: asyncio.Task | None = None
+        self._unsub_log_refresh: CALLBACK_TYPE | None = None
         self._unsub_web: Any = None
         self._components: dict[tuple[int, int], dict] = {}
         self._component_states: dict[tuple[int, int], dict] = {}
+        # Components the central said it doesn't have, warned about once.
+        self._not_found: set[tuple[int, int]] = set()
         # Control-connection status, shown by the central's diagnostic entities.
         self.connected = False
         self.last_event: datetime | None = None
@@ -183,6 +192,9 @@ class TeletaskHub:
             self._set_connected(False)
             self._note_failure()
             self._schedule_reconnect()
+        self._unsub_log_refresh = async_track_time_interval(
+            self.hass, self._refresh_logs, LOG_REFRESH_INTERVAL
+        )
         return True
 
     @property
@@ -253,6 +265,9 @@ class TeletaskHub:
         if self._unsub_web:
             self._unsub_web()
             self._unsub_web = None
+        if self._unsub_log_refresh:
+            self._unsub_log_refresh()
+            self._unsub_log_refresh = None
         if self._reconnect_task and not self._reconnect_task.done():
             self._reconnect_task.cancel()
         # The next setup (reload) re-evaluates the connection; an unloaded or
@@ -314,8 +329,12 @@ class TeletaskHub:
     @callback
     def _async_sync_device_registry(self) -> None:
         """Push refreshed versions/serial/MAC into the central's device entry."""
+        if self.central_device_id is None:
+            return  # setup registers the central with the info it has then
+        # By registry id: looking it up by identifier (async_get_device) is
+        # deprecated, and its replacement only exists in HA 2026.11+.
         registry = dr.async_get(self.hass)
-        device = registry.async_get_device(identifiers={(DOMAIN, self.central_id)})
+        device = registry.async_get(self.central_device_id)
         if device is None:
             return
         info = self.central_device_info
@@ -378,6 +397,55 @@ class TeletaskHub:
         finally:
             self.resyncing = False
 
+    def _log_functions(self) -> list[int]:
+        """Function types to open a LOG channel for, in config order."""
+        return list(dict.fromkeys(
+            fn for fn, _ in self._components if fn not in WRITE_ONLY_FUNCTIONS
+        ))
+
+    async def _send_subscriptions(self) -> bool:
+        """Subscribe to state changes; False when the connection dropped."""
+        if self.g3:
+            await self._subscribe_all_g3()
+            return self._client.connected
+        return await self._send_logs()
+
+    async def _send_logs(self) -> bool:
+        """Open the LOG channel of every function type.
+
+        False when the central didn't acknowledge one: the client then has
+        dropped the connection and the reconnect subscribes again.
+        """
+        for fn in self._log_functions():
+            if fn in REPORT_ONLY_FUNCTIONS:
+                # Badge reports need the DoIP per-device subscription on 202/1;
+                # LOG is sent as well for centrals that only know the legacy one.
+                _LOGGER.debug("SUBSCRIBE fn=%d num=1", fn)
+                await self._client.subscribe_device(fn, 1)
+            _LOGGER.debug("LOG subscribe fn=%d", fn)
+            try:
+                await self._client.log_subscribe(fn)
+            except TeletaskNotConnectedError as exc:
+                _LOGGER.warning(
+                    "Could not subscribe to state changes of function %d on the "
+                    "Teletask central (%s); reconnecting", fn, exc,
+                )
+                return False
+            await asyncio.sleep(0.02)
+        return True
+
+    async def _refresh_logs(self, _now: datetime | None = None) -> None:
+        """Renew the subscriptions a PROSOFT download may have closed."""
+        if not self._client.connected or self.resyncing:
+            return  # a reconnect or subscribe is already doing this
+        _LOGGER.debug("Refreshing subscriptions")
+        self.resyncing = True
+        try:
+            if await self._send_subscriptions():
+                await asyncio.sleep(RESYNC_SETTLE_SECONDS)
+        finally:
+            self.resyncing = False
+
     async def _subscribe_all_inner(self) -> None:
         _LOGGER.debug(
             "Subscribing %d components across %d function types",
@@ -385,11 +453,9 @@ class TeletaskHub:
             len({fn for fn, _ in self._components}),
         )
         # Step 1: Subscribe per function type (LOG covers all components of that type).
-        # The central also sends a "welcome" event with current state for each component.
-        if self.g3:
-            await self._subscribe_all_g3()
-        else:
-            await self._subscribe_all_legacy()
+        # G3 centrals use 0x22/0x23 instead (deprecated LOG).
+        if not await self._send_subscriptions():
+            return
         # Step 2: GROUPGET per component to guarantee an immediate state reply.
         for fn, number in self._components:
             if not self.can_request_state(fn):
@@ -398,7 +464,7 @@ class TeletaskHub:
             await self._client.groupget(fn, number)
             await asyncio.sleep(0.02)
         _LOGGER.debug("Waiting for central to deliver all subscription replies…")
-        await asyncio.sleep(1.5)
+        await asyncio.sleep(RESYNC_SETTLE_SECONDS)
         _LOGGER.debug("Subscription complete. Cached states: %s", self._component_states)
 
     async def _subscribe_all_g3(self) -> None:
@@ -416,22 +482,6 @@ class TeletaskHub:
         for fn, numbers in by_function.items():
             _LOGGER.debug("SUBSCRIBE fn=%d numbers=%s", fn, numbers)
             await self._client.subscribe_devices(fn, sorted(numbers))
-            await asyncio.sleep(0.02)
-
-    async def _subscribe_all_legacy(self) -> None:
-        """G2: LOG (0x03) per function type, as before."""
-        seen: set[int] = set()
-        for fn, number in self._components:
-            if fn in WRITE_ONLY_FUNCTIONS or fn in seen:
-                continue
-            seen.add(fn)
-            if fn in REPORT_ONLY_FUNCTIONS:
-                # Badge reports need the DoIP per-device subscription on 202/1;
-                # LOG is sent as well for centrals that only know the legacy one.
-                _LOGGER.debug("SUBSCRIBE fn=%d num=1", fn)
-                await self._client.subscribe_device(fn, 1)
-            _LOGGER.debug("LOG subscribe fn=%d", fn)
-            await self._client.log_subscribe(fn)
             await asyncio.sleep(0.02)
 
     # ------------------------------------------------------------------
@@ -520,6 +570,9 @@ class TeletaskHub:
         self.last_event = dt_util.utcnow()
         async_dispatcher_send(self.hass, self.status_signal)
         key = (event.function, event.number)
+        if event.not_found:
+            self._warn_not_found(key)
+            return
         if event.function == FunctionCode.SENSOR and event.raw and key in self._components:
             # The report layout is the same for every sensor zone; how its
             # values convert depends on the sensor type in config.json.
@@ -547,6 +600,26 @@ class TeletaskHub:
             number=event.number,
         )
         async_dispatcher_send(self.hass, signal, event.state)
+
+    def _warn_not_found(self, key: tuple[int, int]) -> None:
+        if key in self._not_found:
+            return
+        self._not_found.add(key)
+        comp = self._components.get(key)
+        if comp is None:
+            _LOGGER.debug("Central has no function %d number %d", *key)
+            return
+        type_name = comp["function_name"]
+        hint = (
+            f" {type_name} exists only on centrals with the DoIP protocol (PROSOFT 5);"
+            " for an input on a TDS12117 or a push button, use INPUT."
+            if type_name in DOIP_ONLY_TYPES
+            else " Check the number in PROSOFT."
+        )
+        _LOGGER.warning(
+            'The Teletask central has no %s %d ("%s"), so it stays unknown.%s',
+            type_name, key[1], comp["description"], hint,
+        )
 
     @callback
     def _on_disconnect(self) -> None:

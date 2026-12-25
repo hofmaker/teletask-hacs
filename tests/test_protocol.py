@@ -993,3 +993,51 @@ class TestDisplayMessage:
         assert display_targets({"bus_numbers": [2], "address_numbers": [7]}) == ([2], [7])
         with pytest.raises(ValueError):
             display_targets({"bus_numbers": "1,1", "address_numbers": "13"})
+
+
+# ---------------------------------------------------------------------------
+# 3b. "No such component": the central sends our GET back without a state
+# ---------------------------------------------------------------------------
+
+class TestParseNotFound:
+    """Seen on a PICOS for DIGITALINPUT 15 and an unknown FLAG 4."""
+
+    def _parse(self, hex_frame: str, *requested: tuple[int, int]) -> TeletaskEvent | None:
+        frame = bytes.fromhex(hex_frame)
+        client = _client()
+        client._requested.update(requested)
+        event, consumed = client._parse_frame(bytearray(frame))
+        assert consumed == len(frame)
+        return event
+
+    def test_unknown_digitalinput_is_not_a_relay(self):
+        evt = self._parse("02 07 06 01 1c 00 0f 3b", (FunctionCode.DIGITALINPUT, 15))
+        assert evt is not None
+        assert evt.not_found
+        assert (evt.function, evt.number) == (FunctionCode.DIGITALINPUT, 15)
+        assert evt.state == {}
+
+    def test_unknown_flag(self):
+        evt = self._parse("02 07 06 01 0f 00 04 23", (FunctionCode.FLAG, 4))
+        assert evt.not_found
+        assert (evt.function, evt.number) == (FunctionCode.FLAG, 4)
+
+    def test_relay_push_of_same_length_still_parses(self):
+        """A no-CID relay push is also 8 bytes; its NUM_HI byte is 0."""
+        evt = self._parse(_make_push_frame(FunctionCode.RELAY, 5, STATE_ON).hex())
+        assert not evt.not_found
+        assert (evt.function, evt.number, evt.state) == (FunctionCode.RELAY, 5, {"state": "ON"})
+
+    def test_push_that_looks_like_a_reply_but_was_not_asked(self):
+        """Relay 300 ON has the reply's shape (CID 1, then 0x01); nothing asked for it."""
+        evt = self._parse(_make_push_frame(FunctionCode.RELAY, 300, STATE_ON).hex(),
+                          (FunctionCode.FLAG, 4))
+        assert not evt.not_found
+        assert evt.number == 300
+
+    @pytest.mark.asyncio
+    async def test_groupget_remembers_the_request(self):
+        client = _client()
+        client._connected = False  # _send only logs when not connected
+        await client.groupget(FunctionCode.DIGITALINPUT, 15)
+        assert (FunctionCode.DIGITALINPUT, 15) in client._requested

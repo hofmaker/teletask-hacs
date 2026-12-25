@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed (fork, on top of upstream 1.9.5)
+- **Unused devices are not removed automatically.** Upstream 1.9.3 deletes them
+  at every start. This fork only lets you delete them by hand, so a mistake in
+  `config.json` never takes devices, names and history with it.
+- **Subscriptions of G3 centrals (`0x22` / `0x23`) are renewed every 5 minutes**,
+  like upstream does for `LOG`. They don't need an acknowledge; the keep-alive does.
+- **The acknowledge may take 5 seconds** instead of 2.
+
 ### Added
 - **G3 centrals (PALAS / DOMUS, PROSOFT 5).** New optional `"generation": "G3"` in
   `config.json`. Sensors are decoded as big-endian 32-bit floats (temperature is
@@ -58,6 +66,77 @@
 - **Log flood while disconnected.** "Cannot send: not connected" (thousands of
   warnings) is now a debug message; the hub logs one warning per outage, with
   the reason, and one more only when the reason changes.
+
+## [1.9.5] — 2026-12-22
+
+### Fixed
+- **Home Assistant's *Enable debug logging* did nothing for Teletask.** With the
+  *Enable debug logging (TX/RX bytes)* setting off, the integration forced its
+  loggers to WARNING at every start and options change, overriding Home
+  Assistant's own debug logging and any `logger:` settings in
+  configuration.yaml. The setting now only changes the log level while it is
+  on, and puts the previous levels back when it is turned off or the
+  integration unloads.
+
+## [1.9.4] — 2026-12-20
+
+### Fixed
+- **The integration could stay disconnected until Home Assistant restarted.**
+  If the connection dropped again while a reconnect was re-subscribing (for
+  example, the central didn't acknowledge a LOG request while busy), no
+  further reconnect was scheduled. The *Teletask central unit unreachable*
+  repair then stayed until a restart or reload. The reconnect now keeps
+  retrying every 30 seconds until the subscription succeeds.
+
+## [1.9.3] — 2026-12-17
+
+### Fixed
+- **Phantom relays such as `RELAY #7168` in the log.** When a PICOS has no
+  component with the number you asked for (a wrong number, or a DoIP-only
+  type such as `DIGITALINPUT`), it answers without a state. That answer was
+  read as a relay with a nonsense number. It is now recognised, and the log
+  warns once which component the central doesn't have. For a DoIP-only type
+  it suggests `INPUT` instead.
+- **Removed components left their device behind.** Deleting a component,
+  or changing its type or number, kept the old device (and its entities)
+  in Home Assistant, and the device page had no Delete button. Devices of
+  components that are no longer in the configuration are now removed when
+  the integration loads, and can also be deleted by hand.
+
+### Changed
+- **Clearer type names in the options.** `INPUT` is now *Inputs: push
+  buttons and wired inputs (e.g. TDS12117)*, and the DoIP types say *DoIP
+  centrals only, not PICOS*. Before, a wired input on a PICOS looked like it
+  belonged under *Digital inputs*, which a PICOS doesn't have.
+- The README explains how to find an input's number (it isn't the terminal
+  number) and that it needs *Edge triggered* in PROSOFT.
+
+## [1.9.2] — 2026-12-05
+
+### Fixed
+- **Deprecation warnings at startup in Home Assistant 2026.11.** Climate
+  zones now use Home Assistant's new temperature API (`native_*`) where it
+  exists, and keep the old one on older versions; the old one stops working
+  in 2027.11. The central's device entry is now looked up by its registry id
+  instead of the deprecated identifier lookup, which stops working in 2027.8.
+
+## [1.9.1] — 2026-12-05
+
+### Fixed
+- **Updates could stop arriving while the connection looked fine.** After a
+  reconnect, the central only reports changes for the functions we subscribe
+  to. If it missed one of those requests (for example on a line that falters
+  right after reconnecting), that whole function type went quiet, while the
+  integration still showed as connected. The central acknowledges every
+  request it receives; subscriptions and the keep-alive now have to be
+  acknowledged within 2 seconds, or the connection is replaced and everything
+  is subscribed again. Found by comparing with jeletask 7.1.
+- **Updates stopped after a PROSOFT download.** The central drops all
+  subscriptions after a download without closing the connection. They are now
+  sent again every 5 minutes.
+- **The reason for a dropped connection could be wrong.** When the integration
+  closed the connection itself, the Repairs entry and logs could say the
+  central had closed it.
 
 ## [1.9.0] — 2026-11-19
 

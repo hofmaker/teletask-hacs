@@ -64,6 +64,9 @@ _FAN_SETTINGS = {"low": 97, "medium": 98, "high": 99, "auto": 89}
 _DEFAULT_MODES = ("heat", "cool", "auto")
 
 
+_NATIVE_TEMPERATURE_API = hasattr(ClimateEntity, "native_temperature_unit")
+
+
 def is_climate_zone(component: dict) -> bool:
     return component.get("config", {}).get("type") == "TEMPERATURECONTROL"
 
@@ -89,7 +92,6 @@ async def async_setup_entry(
 class TeletaskClimate(TeletaskEntity, ClimateEntity):
     """A Teletask climate zone."""
 
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_target_temperature_step = 0.5
     _attr_precision = 0.1
     _attr_min_temp = 5.0
@@ -128,13 +130,29 @@ class TeletaskClimate(TeletaskEntity, ClimateEntity):
     def _is_on(self) -> bool:
         return self._state_dict.get("power") == "ON"
 
-    @property
-    def current_temperature(self) -> float | None:
-        return self._state_dict.get("current_temperature")
+    # HA 2026.11 renamed the temperature API to native_* and deprecated the
+    # old names (removed in 2027.11). Provide whichever this HA knows, so
+    # neither a deprecation warning nor older HA versions break.
+    if _NATIVE_TEMPERATURE_API:
+        _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
 
-    @property
-    def target_temperature(self) -> float | None:
-        return self._state_dict.get("target_temperature")
+        @property
+        def native_current_temperature(self) -> float | None:
+            return self._state_dict.get("current_temperature")
+
+        @property
+        def native_target_temperature(self) -> float | None:
+            return self._state_dict.get("target_temperature")
+    else:
+        _attr_temperature_unit = UnitOfTemperature.CELSIUS
+
+        @property
+        def current_temperature(self) -> float | None:
+            return self._state_dict.get("current_temperature")
+
+        @property
+        def target_temperature(self) -> float | None:
+            return self._state_dict.get("target_temperature")
 
     @property
     def hvac_mode(self) -> HVACMode | None:

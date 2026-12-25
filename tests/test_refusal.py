@@ -130,12 +130,12 @@ async def test_ack_accepts_and_clears_previous_refusal():
         await client.disconnect()
 
 
-async def test_silent_central_is_accepted_after_timeout(monkeypatch):
+async def test_silent_central_is_a_failed_connect(monkeypatch):
     monkeypatch.setattr(client_mod, "HANDSHAKE_TIMEOUT", 0.2)
     async with FakeCentral("silent") as central:
         client = _client(central.port)
-        assert await client.connect() is True
-        await client.disconnect()
+        assert await client.connect() is False
+        assert "no acknowledge" in client.last_error
 
 
 async def test_new_connect_closes_the_old_socket():

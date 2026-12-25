@@ -22,3 +22,10 @@ SIGNAL_HUB_CONNECTION = "teletask_{central_id}_hub_connection"
 # for entity types that have no writable HA state (scenes, momentary buttons).
 # Payload: {"function": str, "number": int, "description": str, "state": str}
 TELETASK_EVENT = "teletask_event"
+
+# Types that only centrals on the DoIP protocol (PROSOFT 5) have; a PICOS or
+# MICROS+ on the classic protocol doesn't know them.
+DOIP_ONLY_TYPES = frozenset({
+    "DIGITALINPUT", "DIMMERGRP", "MOTORGRP", "RGB", "RGBGRP", "TW", "TWGRP",
+    "ALARM", "ACCESS",
+})

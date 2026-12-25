@@ -328,6 +328,62 @@ async def test_diagnostics(hass: HomeAssistant, central) -> None:
     assert diag["connection"]["outage_since"] is not None
 
 
+async def test_lost_connection_raises_repairs_issue(hass: HomeAssistant, central) -> None:
+    """A lasting outage shows a Repairs entry in Settings, and a reconnect clears it."""
+    from datetime import timedelta
+
+    from homeassistant.helpers import issue_registry as ir
+    from homeassistant.helpers.translation import async_get_translations
+    from homeassistant.util import dt as dt_util
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    issue_id = f"central_unreachable_{CID}"
+    registry = ir.async_get(hass)
+    with patch("custom_components.teletask.hub.RECONNECT_INTERVAL", 0.2):
+        await _setup(hass, _entry(central.port))
+        assert registry.async_get_issue(DOMAIN, issue_id) is None
+
+        # The central goes away and stays away: reconnects are refused.
+        # (No wait_closed(): it would wait for the hub's half-closed socket.)
+        central.server.close()
+        for writer in central.writers:
+            writer.close()
+        central.writers.clear()
+        await asyncio.sleep(0.5)
+        await hass.async_block_till_done()
+
+        # Not before the grace period: short blips must not raise an issue.
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=4))
+        await hass.async_block_till_done()
+        assert registry.async_get_issue(DOMAIN, issue_id) is None
+
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=6))
+        await hass.async_block_till_done()
+        issue = registry.async_get_issue(DOMAIN, issue_id)
+        assert issue is not None and issue.active
+        assert issue.severity == ir.IssueSeverity.ERROR
+        assert issue.translation_key == "central_unreachable"
+        placeholders = issue.translation_placeholders
+        assert placeholders["host"] == "127.0.0.1"
+        assert "Connect call failed" in placeholders["error"]  # latest retry's error
+
+        # The text Settings → Repairs shows renders with these placeholders.
+        strings = await async_get_translations(hass, "en", "issues", [DOMAIN])
+        prefix = f"component.{DOMAIN}.issues.central_unreachable"
+        assert strings[f"{prefix}.title"] == "Teletask central unit unreachable"
+        text = strings[f"{prefix}.description"].format(**placeholders)
+        assert f"**{CID}** at `127.0.0.1:{central.port}`" in text
+
+        # The central comes back on the same port: the issue disappears.
+        central.server = await asyncio.start_server(central._handle, "127.0.0.1", central.port)
+        for _ in range(50):
+            await asyncio.sleep(0.1)
+            await hass.async_block_till_done()
+            if registry.async_get_issue(DOMAIN, issue_id) is None:
+                break
+        assert registry.async_get_issue(DOMAIN, issue_id) is None
+
+
 async def test_invalid_service_input_is_reported(hass: HomeAssistant, central) -> None:
     await _setup(hass, _entry(central.port))
     notify_id = _entity_id(hass, "notify", f"teletask_{CID}_54_1000")
@@ -401,3 +457,37 @@ async def test_migration_renames_input_and_timed_function_ids(hass: HomeAssistan
     assert ent_reg.async_get(old_timed.entity_id).unique_id == f"teletask_{CID}_5_5"
     assert ent_reg.async_get(old_button.entity_id).unique_id == f"teletask_{CID}_52_4"
     assert dev_reg.async_get(device.id).identifiers == {(DOMAIN, f"{CID}_52_4")}
+
+
+async def test_debug_option_leaves_home_assistant_log_levels_alone(
+    hass: HomeAssistant, central
+) -> None:
+    """With the option off, Home Assistant's own log levels apply: it never
+    forces WARNING. Turning it on sets DEBUG; off again restores the levels."""
+    import logging
+
+    client = logging.getLogger("custom_components.teletask.client")
+    parent = logging.getLogger("custom_components.teletask")
+    # As after Home Assistant's "Enable debug logging" or `logger:` settings.
+    parent.setLevel(logging.INFO)
+    client.setLevel(logging.NOTSET)
+    try:
+        entry = _entry(central.port)
+        await _setup(hass, entry)
+        assert parent.level == logging.INFO and client.level == logging.NOTSET
+
+        hass.config_entries.async_update_entry(entry, options={"debug_log": True})
+        await hass.async_block_till_done()
+        assert parent.level == logging.DEBUG and client.level == logging.DEBUG
+
+        hass.config_entries.async_update_entry(entry, options={"debug_log": False})
+        await hass.async_block_till_done()
+        assert parent.level == logging.INFO and client.level == logging.NOTSET
+
+        # Unloading with the option on restores the levels too.
+        hass.config_entries.async_update_entry(entry, options={"debug_log": True})
+        await hass.async_block_till_done()
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        assert parent.level == logging.INFO and client.level == logging.NOTSET
+    finally:
+        parent.setLevel(logging.NOTSET)
