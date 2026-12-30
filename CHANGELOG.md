@@ -1,6 +1,6 @@
 # Changelog
 
-## [1.9.7] - unreleased
+## [1.9.7] - 2026-12-30
 
 ### Changed
 - **G3: back within about a minute after a PROSOFT download.** After 20 seconds
