@@ -1,6 +1,6 @@
 # Changelog
 
-## [1.9.6-beta1] - 2026-12-30
+## [1.9.6] - 2026-12-30
 
 ### Changed (fork, on top of upstream 1.9.5)
 - **Unused devices are not removed automatically.** Upstream 1.9.3 deletes them
