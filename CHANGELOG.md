@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.9.7] - unreleased
+
+### Changed
+- **G3: back within about a minute after a PROSOFT download.** After 20 seconds
+  without a report one state is requested. A central that released the session
+  answers nothing: after a second try (5 seconds each) the integration
+  reconnects. Before, that took 3.5 minutes and requested every state on the
+  dead connection, which filled the central's log with errors.
+- **G3: the first reconnect attempts come after 3, 5, 10 and 20 seconds**, then
+  every 30 seconds as before. After a reconnect one state is requested first;
+  all of them only once the central answers.
+
 ## [1.9.6] - 2026-12-30
 
 ### Changed (fork, on top of upstream 1.9.5)

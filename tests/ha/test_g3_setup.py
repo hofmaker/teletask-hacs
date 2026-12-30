@@ -14,6 +14,7 @@ pytest.importorskip("pytest_homeassistant_custom_component")
 
 from homeassistant.core import HomeAssistant  # noqa: E402
 from homeassistant.helpers import device_registry as dr  # noqa: E402
+from homeassistant.util import dt as dt_util  # noqa: E402
 
 from .test_setup import (  # noqa: E402, F401  (fixtures are used by name)
     CID, DOMAIN, FakeCentral, _custom_integrations, _entity_id, _entry, _frame, _no_web_page, _setup,
@@ -101,12 +102,30 @@ def _subscribes(g3) -> int:
 
 async def _silent_hub(hass, g3, monkeypatch):
     monkeypatch.setattr(hub_mod, "PROBE_REPLY_SECONDS", 1)
+    monkeypatch.setattr(hub_mod, "PING_REPLY_SECONDS", 0.5)
     monkeypatch.setattr(hub_mod, "RECONNECT_INTERVAL", 0.1)
     entry = _g3_entry(g3.port)
     await _setup(hass, entry)
     hub = hass.data[DOMAIN][entry.entry_id]
-    hub._silent_since -= timedelta(minutes=4)
+    _age(hub, timedelta(minutes=4))
     return hub
+
+
+def _age(hub, delta) -> None:
+    hub._silent_since -= delta
+    hub.last_event -= delta
+
+
+async def _until(condition, seconds: float = 30) -> None:
+    async with asyncio.timeout(seconds):
+        while not condition():
+            await asyncio.sleep(0.05)
+
+
+def _kill_session(g3, monkeypatch) -> None:
+    """The central keeps acknowledging, but answers no request (as after a download)."""
+    for key in list(STATES):
+        monkeypatch.delitem(STATES, key)
 
 
 async def test_missed_change_reconnects_and_subscribes_again(hass: HomeAssistant, g3, monkeypatch, caplog) -> None:
@@ -122,14 +141,56 @@ async def test_missed_change_reconnects_and_subscribes_again(hass: HomeAssistant
     assert hass.states.get(_entity_id(hass, "switch", f"teletask_{CID}_15_22")).state == "off"
 
 
-async def test_no_answer_reconnects(hass: HomeAssistant, g3, monkeypatch, caplog) -> None:
+async def test_dead_session_is_found_with_two_requests(hass: HomeAssistant, g3, monkeypatch, caplog) -> None:
     hub = await _silent_hub(hass, g3, monkeypatch)
-    for key in list(STATES):
-        monkeypatch.delitem(STATES, key)  # keep-alives are still acknowledged
+    hub._silent_since = hub.last_event = dt_util.utcnow() - timedelta(seconds=25)
+    states, requests = dict(STATES), len(g3.frames(0x09))
+    _kill_session(g3, monkeypatch)
     await hub._check_silence()
-    assert "no answer to a state request" in caplog.text
-    await asyncio.sleep(0.5)
-    assert len(g3.writers) == 2
+    assert not hub.connected
+    assert "no longer answers state requests" in caplog.text
+    assert len(g3.frames(0x09)) == requests + hub_mod.PING_TRIES  # not every state
+    STATES.update(states)  # the central is back
+    await _until(lambda: hub.connected and not hub.resyncing)
+    assert (15, 22) in hub._answered
+
+
+async def test_central_not_ready_after_reconnect_is_not_flooded(hass: HomeAssistant, g3, monkeypatch) -> None:
+    hub = await _silent_hub(hass, g3, monkeypatch)
+    states = dict(STATES)
+    _kill_session(g3, monkeypatch)
+    requests = len(g3.frames(0x09))
+    await hub._check_silence()
+    await _until(lambda: len(g3.writers) >= 3)  # connects, but gets no answers
+    connections = len(g3.writers)
+    assert len(g3.frames(0x09)) - requests <= hub_mod.PING_TRIES * connections
+    monkeypatch.setitem(states, (15, 22), (0, b"\x00"))  # changed meanwhile
+    STATES.update(states)
+    await _until(lambda: hub.connected and not hub.resyncing)
+    assert hass.states.get(_entity_id(hass, "switch", f"teletask_{CID}_15_22")).state == "off"
+
+
+async def test_all_known_devices_gone_does_not_reconnect_forever(hass: HomeAssistant, g3, monkeypatch) -> None:
+    hub = await _silent_hub(hass, g3, monkeypatch)
+    monkeypatch.setattr(hub_mod, "PING_REPLY_SECONDS", 0.05)
+    hub._answered = {(1, 98): None, (1, 99): None}  # not in the new project
+    await hub._check_silence()
+    await _until(lambda: (1, 1) in hub._answered)
+    await _until(lambda: hub.connected and not hub.resyncing)
+    assert hub._unverified == 0
+    await hub._check_silence()
+    assert hub.connected
+
+
+async def test_ping_keeps_a_quiet_connection(hass: HomeAssistant, g3, monkeypatch) -> None:
+    hub = await _silent_hub(hass, g3, monkeypatch)
+    hub._silent_since = hub.last_event = dt_util.utcnow() - timedelta(seconds=25)
+    since, requests = hub._silent_since, len(g3.frames(0x09))
+    await hub._check_silence()
+    assert hub.connected and len(g3.frames(0x09)) == requests + 1
+    assert hub._silent_since == since  # an answer is no proof that changes are reported
+    await hub._check_silence()  # just answered: nothing to ask
+    assert len(g3.frames(0x09)) == requests + 1
 
 
 async def test_quiet_house_keeps_its_connection_and_is_checked_less(hass: HomeAssistant, g3, monkeypatch) -> None:
@@ -140,14 +201,15 @@ async def test_quiet_house_keeps_its_connection_and_is_checked_less(hass: HomeAs
     assert _subscribes(g3) == subscribes
     assert len(g3.frames(0x09)) > requests
     assert hub._silence_limit == 2 * hub_mod.SILENCE_LIMIT
-    hub._silent_since -= timedelta(minutes=4)
+    _age(hub, timedelta(minutes=4))
     requests = len(g3.frames(0x09))
     await hub._check_silence()
-    assert len(g3.frames(0x09)) == requests  # not yet
+    assert len(g3.frames(0x09)) <= requests + 1  # only the ping, not yet every state
 
     g3.push(report(1, 1, b"\x00"))  # a report by itself: back to normal
     await asyncio.sleep(0.1)
     assert hub._silence_limit == hub_mod.SILENCE_LIMIT
+    requests = len(g3.frames(0x09))
     await hub._check_silence()
     assert len(g3.frames(0x09)) == requests
 

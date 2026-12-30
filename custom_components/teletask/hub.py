@@ -71,10 +71,23 @@ LOG_REFRESH_INTERVAL = timedelta(minutes=5)
 # ("JWT Token not found" in its log) and commands are lost, while the keep-alive
 # is still acknowledged. Only a new TCP connection helps. So after this much
 # silence the states are requested; a missed change or no answer → reconnect.
-SILENCE_CHECK_INTERVAL = timedelta(seconds=30)
 SILENCE_LIMIT = timedelta(seconds=210)
+SILENCE_CHECK_INTERVAL = timedelta(seconds=10)
+# Long before that, one state is requested of a device that answered before. A
+# released session answers nothing, so this finds it within a minute, without
+# requesting every state on a dead connection (two errors in the central's log
+# for each request).
+PING_AFTER = timedelta(seconds=20)
+PING_REPLY_SECONDS = 5
+PING_TRIES = 2  # different devices: one may be gone from the new project
+# After this many new connections without an answer, request everything anyway:
+# the devices that answered before may all be gone from the new project.
+UNVERIFIED_MAX = 5
+# G3: the first waits before reconnecting, then RECONNECT_INTERVAL. The central
+# is usually back within a minute after a download.
+RECONNECT_DELAYS_G3 = (3, 5, 10, 20)
 # Each check without a report in between doubles the wait, up to this: a house
-# where nothing happens isn't polled every few minutes all night.
+# where nothing happens doesn't get every state requested all night.
 SILENCE_LIMIT_MAX = timedelta(minutes=15)
 PROBE_REPLY_SECONDS = 5  # how long to wait for the answers to a check
 # How long a (re)subscribe keeps `resyncing` set after its last frame, so the
@@ -162,6 +175,12 @@ class TeletaskHub:
         self._probing = False
         self._probe_replies = 0
         self._probe_missed: tuple[int, int] | None = None
+        # G3: devices that sent a state, the latest last; the device being
+        # pinged and its answer; new connections in a row that didn't answer.
+        self._answered: dict[tuple[int, int], None] = {}
+        self._ping_key: tuple[int, int] | None = None
+        self._ping_answer = asyncio.Event()
+        self._unverified = 0
         # The central has no support page (404): not an error, don't ask again.
         self.web_page_missing = False
         self.status_signal = SIGNAL_HUB_STATUS.format(central_id=central_id)
@@ -484,9 +503,18 @@ class TeletaskHub:
         keep-alive acknowledged, while the central reports nothing any more.
         Only a new connection brings the reports back.
         """
-        if not self._client.connected or self.resyncing or self._silent_since is None:
+        if (
+            not self._client.connected or self.resyncing
+            or self._silent_since is None or self._ping_key is not None
+        ):
             return
-        silence = dt_util.utcnow() - self._silent_since
+        now = dt_util.utcnow()
+        if now - max(self._silent_since, self.last_event or self._silent_since) >= PING_AFTER:
+            if not await self._session_answers():
+                if self._client.connected:
+                    self._client.drop("the central no longer answers state requests")
+                return
+        silence = now - self._silent_since
         if silence < self._silence_limit:
             return
         _LOGGER.debug("No reports for %s, requesting the states", _format_duration(silence))
@@ -504,6 +532,27 @@ class TeletaskHub:
         else:
             return  # nothing missed: it's just quiet
         self._client.drop(f"the central stopped reporting changes: {what}")
+
+    async def _session_answers(self) -> bool:
+        """G3: request one known state; False when the central doesn't answer.
+
+        True as well when no device ever answered: there is nothing to ask then.
+        """
+        keys = list(reversed(self._answered))[:PING_TRIES]
+        try:
+            for key in keys:
+                self._ping_answer.clear()
+                self._ping_key = key
+                await self._client.groupget(*key)
+                try:
+                    await asyncio.wait_for(self._ping_answer.wait(), PING_REPLY_SECONDS)
+                    return True
+                except asyncio.TimeoutError:
+                    if not self._client.connected:
+                        return False
+        finally:
+            self._ping_key = None
+        return not keys
 
     async def _probe_states(self) -> None:
         """Request the states; stops at the first one that changed unreported."""
@@ -532,6 +581,15 @@ class TeletaskHub:
         # G3 centrals use 0x22/0x23 instead (deprecated LOG).
         if not await self._send_subscriptions():
             return
+        if self.g3 and self._unverified < UNVERIFIED_MAX:
+            # The central may accept connections before it is ready after a
+            # download. Try again later instead of requesting every state.
+            if not await self._session_answers():
+                self._unverified += 1
+                if self._client.connected:
+                    self._client.drop("the central doesn't answer state requests yet")
+                return
+        self._unverified = 0
         # Step 2: GROUPGET per component to guarantee an immediate state reply.
         for fn, number in self._components:
             if not self.can_request_state(fn):
@@ -659,13 +717,18 @@ class TeletaskHub:
             )
             if decoded is not None:
                 event.state = decoded
+        if self._ping_key is not None:
+            self._ping_answer.set()  # any state proves that the session works
+        if self.g3 and key in self._components and self.can_request_state(event.function):
+            self._answered.pop(key, None)
+            self._answered[key] = None
         prev = self._component_states.get(key)
         self._component_states[key] = event.state
         if self._probing:
             self._probe_replies += 1
             if prev and prev != event.state and self._probe_missed is None:
                 self._probe_missed = key
-        elif not self.resyncing:
+        elif not self.resyncing and key != self._ping_key:
             # Reported by itself, so the subscriptions work.
             self._silent_since = self.last_event
             self._silence_limit = SILENCE_LIMIT
@@ -1006,8 +1069,9 @@ class TeletaskHub:
         # The connection can drop again during the resubscribe; the disconnect
         # callback can't start a new loop then (this one is still running), so
         # this loop must notice it and carry on, or nobody retries any more.
+        delays = iter(RECONNECT_DELAYS_G3 if self.g3 else ())
         while True:
-            await asyncio.sleep(RECONNECT_INTERVAL)
+            await asyncio.sleep(min(next(delays, RECONNECT_INTERVAL), RECONNECT_INTERVAL))
             if self._client.connected:
                 return
             self._reconnect_attempts += 1
