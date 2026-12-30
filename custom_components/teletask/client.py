@@ -1017,6 +1017,10 @@ class TeletaskClient:
         if reader is self._reader:
             self._handle_disconnect(reason)
 
+    def drop(self, reason: str) -> None:
+        """Give up this connection, so the hub makes a new one."""
+        self._handle_disconnect(reason)
+
     def _handle_disconnect(self, reason: str = "connection lost") -> None:
         """Close this connection and notify the hub so it schedules a reconnect."""
         if not self._connected:

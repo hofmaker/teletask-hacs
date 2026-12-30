@@ -60,9 +60,10 @@ async def async_get_config_entry_diagnostics(
             "repairs_issue_open": issue is not None and issue.active,
             "last_event": _iso(hub.last_event),
             "resyncing": hub.resyncing,
+            "silent_since": _iso(hub._silent_since),
         },
         "central_web_page": {
-            "reachable": web.last_update_success,
+            "reachable": web.last_update_success and not hub.web_page_missing,
             "last_error": str(web.last_exception) if web.last_exception else None,
             "info": asdict(hub.central_info),
             "clock": _iso(web.data.clock) if web.data else None,

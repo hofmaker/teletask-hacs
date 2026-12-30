@@ -4,7 +4,10 @@ from __future__ import annotations
 import asyncio
 import json
 import struct
+from datetime import timedelta
+from unittest.mock import patch
 
+import aiohttp
 import pytest
 
 pytest.importorskip("pytest_homeassistant_custom_component")
@@ -15,6 +18,10 @@ from homeassistant.helpers import device_registry as dr  # noqa: E402
 from .test_setup import (  # noqa: E402, F401  (fixtures are used by name)
     CID, DOMAIN, FakeCentral, _custom_integrations, _entity_id, _entry, _frame, _no_web_page, _setup,
 )
+
+import custom_components.teletask.hub as hub_mod  # noqa: E402
+
+REAL_FETCH = hub_mod.TeletaskHub._async_fetch_web  # before the fixture replaces it
 
 CONFIG = {"generation": "G3", "componentsTypes": {
     "RELAY": [{"number": 1, "description": "Hall"}],
@@ -85,13 +92,99 @@ async def test_g3_states_flags_and_refresh(hass: HomeAssistant, g3, caplog) -> N
     await asyncio.sleep(0.1)
     assert hass.states.get(fire).state == "off"
 
-    # The 5-minute refresh subscribes again, never with the deprecated LOG.
+    assert g3.frames(0x03) == []  # never the deprecated LOG
+
+
+def _subscribes(g3) -> int:
+    return len(g3.frames(0x22)) + len(g3.frames(0x23))
+
+
+async def _silent_hub(hass, g3, monkeypatch):
+    monkeypatch.setattr(hub_mod, "PROBE_REPLY_SECONDS", 1)
+    monkeypatch.setattr(hub_mod, "RECONNECT_INTERVAL", 0.1)
+    entry = _g3_entry(g3.port)
+    await _setup(hass, entry)
     hub = hass.data[DOMAIN][entry.entry_id]
-    before = len(g3.frames(0x22)) + len(g3.frames(0x23))
-    await hub._refresh_logs()
-    assert len(g3.frames(0x22)) + len(g3.frames(0x23)) == 2 * before > 0
-    assert g3.frames(0x03) == []
+    hub._silent_since -= timedelta(minutes=4)
+    return hub
+
+
+async def test_missed_change_reconnects_and_subscribes_again(hass: HomeAssistant, g3, monkeypatch, caplog) -> None:
+    hub = await _silent_hub(hass, g3, monkeypatch)
+    subscribes, connections = _subscribes(g3), len(g3.writers)
+    monkeypatch.setitem(STATES, (15, 22), (0, b"\x00"))  # changed, but not reported
+    await hub._check_silence()
+    assert "FLAG 22 was not reported" in caplog.text
+    await asyncio.sleep(3)
     assert hub.connected
+    assert len(g3.writers) == connections + 1
+    assert _subscribes(g3) == 2 * subscribes
+    assert hass.states.get(_entity_id(hass, "switch", f"teletask_{CID}_15_22")).state == "off"
+
+
+async def test_no_answer_reconnects(hass: HomeAssistant, g3, monkeypatch, caplog) -> None:
+    hub = await _silent_hub(hass, g3, monkeypatch)
+    for key in list(STATES):
+        monkeypatch.delitem(STATES, key)  # keep-alives are still acknowledged
+    await hub._check_silence()
+    assert "no answer to a state request" in caplog.text
+    await asyncio.sleep(0.5)
+    assert len(g3.writers) == 2
+
+
+async def test_quiet_house_keeps_its_connection_and_is_checked_less(hass: HomeAssistant, g3, monkeypatch) -> None:
+    hub = await _silent_hub(hass, g3, monkeypatch)
+    subscribes, requests = _subscribes(g3), len(g3.frames(0x09))
+    await hub._check_silence()
+    assert hub.connected and len(g3.writers) == 1
+    assert _subscribes(g3) == subscribes
+    assert len(g3.frames(0x09)) > requests
+    assert hub._silence_limit == 2 * hub_mod.SILENCE_LIMIT
+    hub._silent_since -= timedelta(minutes=4)
+    requests = len(g3.frames(0x09))
+    await hub._check_silence()
+    assert len(g3.frames(0x09)) == requests  # not yet
+
+    g3.push(report(1, 1, b"\x00"))  # a report by itself: back to normal
+    await asyncio.sleep(0.1)
+    assert hub._silence_limit == hub_mod.SILENCE_LIMIT
+    await hub._check_silence()
+    assert len(g3.frames(0x09)) == requests
+
+
+async def test_no_check_while_reports_arrive_or_offline(hass: HomeAssistant, g3, monkeypatch) -> None:
+    hub = await _silent_hub(hass, g3, monkeypatch)
+    requests = len(g3.frames(0x09))
+    g3.push(report(1, 1, b"\xff"))
+    await asyncio.sleep(0.1)
+    await hub._check_silence()
+    assert len(g3.frames(0x09)) == requests
+    monkeypatch.setattr(hub_mod, "RECONNECT_INTERVAL", 60)
+    for writer in g3.writers:
+        writer.close()
+    await asyncio.sleep(0.2)
+    hub._silent_since -= timedelta(hours=1)
+    await hub._check_silence()
+    assert not hub.connected and len(g3.frames(0x09)) == requests
+    await hub.async_stop()
+
+
+async def test_missing_web_page_is_no_error(hass: HomeAssistant, g3, caplog) -> None:
+    asked = []
+
+    async def not_found(self, path):
+        asked.append(path)
+        raise aiohttp.ClientResponseError(None, (), status=404, message="Not Found")
+
+    with patch("custom_components.teletask.hub.TeletaskHub._async_fetch_web", REAL_FETCH), \
+         patch("custom_components.teletask.hub.TeletaskHub._async_get_page", not_found):
+        entry = _g3_entry(g3.port)
+        await _setup(hass, entry)
+    hub = hass.data[DOMAIN][entry.entry_id]
+    assert len(asked) == 1 and hub.web_coordinator.update_interval is None
+    assert not [r for r in caplog.records if r.levelname == "ERROR" and "teletask" in r.name]
+    clock = _entity_id(hass, "sensor", f"teletask_{CID}_central_clock")
+    assert hass.states.get(clock).state == "unavailable"
 
 
 async def test_g3_grouped_devices_survive_a_restart(hass: HomeAssistant, g3) -> None:

@@ -1,13 +1,21 @@
 # Changelog
 
-## [Unreleased]
+## [1.9.6-beta1] - 2026-12-30
 
 ### Changed (fork, on top of upstream 1.9.5)
 - **Unused devices are not removed automatically.** Upstream 1.9.3 deletes them
   at every start. This fork only lets you delete them by hand, so a mistake in
   `config.json` never takes devices, names and history with it.
-- **Subscriptions of G3 centrals (`0x22` / `0x23`) are renewed every 5 minutes**,
-  like upstream does for `LOG`. They don't need an acknowledge; the keep-alive does.
+- **A silent G3 connection repairs itself.** After a PROSOFT download a PALAS can
+  keep the connection open and acknowledge every keep-alive, but report nothing
+  any more and lose every command. After 3.5 minutes without a report the states are requested; a change
+  that wasn't reported, or no answer, makes the integration reconnect. The wait
+  doubles (up to 15 minutes) while nothing happens in the house.
+- **G3 subscriptions are no longer renewed every 5 minutes.** That can't revive
+  such a connection, and a PALAS logs an error for each one. The errors at the
+  first subscribe after connecting remain.
+- **No error when a G3 central has no support web page** (404). It is asked once
+  per start; the clock and project sensors stay unavailable.
 - **The acknowledge may take 5 seconds** instead of 2.
 
 ### Added

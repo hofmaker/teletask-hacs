@@ -66,6 +66,17 @@ CONNECTION_STATUSES = [STATUS_CONNECTED, STATUS_LICENSE_REFUSED, STATUS_REFUSED,
 # The central closes every LOG channel after a PROSOFT download (TDS library
 # §3.5) without dropping the connection; sending the LOGs again reopens them.
 LOG_REFRESH_INTERVAL = timedelta(minutes=5)
+# On a G3 central that doesn't work. A PROSOFT download can make a PALAS release
+# the session behind a connection it keeps open: subscriptions then fail
+# ("JWT Token not found" in its log) and commands are lost, while the keep-alive
+# is still acknowledged. Only a new TCP connection helps. So after this much
+# silence the states are requested; a missed change or no answer → reconnect.
+SILENCE_CHECK_INTERVAL = timedelta(seconds=30)
+SILENCE_LIMIT = timedelta(seconds=210)
+# Each check without a report in between doubles the wait, up to this: a house
+# where nothing happens isn't polled every few minutes all night.
+SILENCE_LIMIT_MAX = timedelta(minutes=15)
+PROBE_REPLY_SECONDS = 5  # how long to wait for the answers to a check
 # How long a (re)subscribe keeps `resyncing` set after its last frame, so the
 # state replies that follow aren't taken for new presses.
 RESYNC_SETTLE_SECONDS = 1.5
@@ -144,6 +155,15 @@ class TeletaskHub:
         # Control-connection status, shown by the central's diagnostic entities.
         self.connected = False
         self.last_event: datetime | None = None
+        # G3: since when the central reported nothing by itself, how long that
+        # may last before a check, and the running check's result.
+        self._silent_since: datetime | None = None
+        self._silence_limit = SILENCE_LIMIT
+        self._probing = False
+        self._probe_replies = 0
+        self._probe_missed: tuple[int, int] | None = None
+        # The central has no support page (404): not an error, don't ask again.
+        self.web_page_missing = False
         self.status_signal = SIGNAL_HUB_STATUS.format(central_id=central_id)
         self.connection_signal = SIGNAL_HUB_CONNECTION.format(central_id=central_id)
         # Device registry id of the central, set by async_setup_entry before the
@@ -192,9 +212,14 @@ class TeletaskHub:
             self._set_connected(False)
             self._note_failure()
             self._schedule_reconnect()
-        self._unsub_log_refresh = async_track_time_interval(
-            self.hass, self._refresh_logs, LOG_REFRESH_INTERVAL
-        )
+        if self.g3:
+            self._unsub_log_refresh = async_track_time_interval(
+                self.hass, self._check_silence, SILENCE_CHECK_INTERVAL
+            )
+        else:
+            self._unsub_log_refresh = async_track_time_interval(
+                self.hass, self._refresh_logs, LOG_REFRESH_INTERVAL
+            )
         return True
 
     @property
@@ -320,6 +345,11 @@ class TeletaskHub:
             serial_html = await self._async_get_page(SERIAL_PATH)
             time_html = await self._async_get_page(TIME_PATH)
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            if self.g3 and getattr(exc, "status", None) == 404:
+                _LOGGER.debug("The central has no support web page (404)")
+                self.web_page_missing = True
+                self.web_coordinator.update_interval = None  # stop polling
+                return CentralWebData(CentralInfo(), None, None)
             raise UpdateFailed(f"Central web page at {self.host} unreachable: {exc}") from exc
         now = dt_util.now()
         clock = parse_time_page(time_html, dt_util.get_default_time_zone())
@@ -396,6 +426,7 @@ class TeletaskHub:
             await self._subscribe_all_inner()
         finally:
             self.resyncing = False
+            self._silent_since = dt_util.utcnow()
 
     def _log_functions(self) -> list[int]:
         """Function types to open a LOG channel for, in config order."""
@@ -445,6 +476,51 @@ class TeletaskHub:
                 await asyncio.sleep(RESYNC_SETTLE_SECONDS)
         finally:
             self.resyncing = False
+
+    async def _check_silence(self, _now: datetime | None = None) -> None:
+        """G3: find out whether a silent central still reports changes.
+
+        After a PROSOFT download the connection can stay up, with every
+        keep-alive acknowledged, while the central reports nothing any more.
+        Only a new connection brings the reports back.
+        """
+        if not self._client.connected or self.resyncing or self._silent_since is None:
+            return
+        silence = dt_util.utcnow() - self._silent_since
+        if silence < self._silence_limit:
+            return
+        _LOGGER.debug("No reports for %s, requesting the states", _format_duration(silence))
+        await self._probe_states()
+        if not self._client.connected:
+            return  # dropped meanwhile; the reconnect is already scheduled
+        self._silence_limit = min(self._silence_limit * 2, SILENCE_LIMIT_MAX)
+        self._silent_since = dt_util.utcnow()
+        if self._probe_missed is not None:
+            fn, number = self._probe_missed
+            comp = self._components.get((fn, number), {})
+            what = f"a change of {comp.get('function_name', fn)} {number} was not reported"
+        elif self._probe_replies == 0 and any(self.can_request_state(fn) for fn, _ in self._components):
+            what = "no answer to a state request"
+        else:
+            return  # nothing missed: it's just quiet
+        self._client.drop(f"the central stopped reporting changes: {what}")
+
+    async def _probe_states(self) -> None:
+        """Request the states; stops at the first one that changed unreported."""
+        self.resyncing = self._probing = True
+        self._probe_replies, self._probe_missed = 0, None
+        try:
+            for fn, number in list(self._components):
+                if self._probe_missed is not None or not self._client.connected:
+                    return
+                if self.can_request_state(fn):
+                    await self._client.groupget(fn, number)
+            for _ in range(int(PROBE_REPLY_SECONDS / 0.5)):
+                await asyncio.sleep(0.5)
+                if self._probe_missed is not None or not self._client.connected:
+                    return
+        finally:
+            self.resyncing = self._probing = False
 
     async def _subscribe_all_inner(self) -> None:
         _LOGGER.debug(
@@ -571,7 +647,8 @@ class TeletaskHub:
         async_dispatcher_send(self.hass, self.status_signal)
         key = (event.function, event.number)
         if event.not_found:
-            self._warn_not_found(key)
+            if not self._probing:  # a dead session may refuse every request
+                self._warn_not_found(key)
             return
         if event.function == FunctionCode.SENSOR and event.raw and key in self._components:
             # The report layout is the same for every sensor zone; how its
@@ -584,6 +661,14 @@ class TeletaskHub:
                 event.state = decoded
         prev = self._component_states.get(key)
         self._component_states[key] = event.state
+        if self._probing:
+            self._probe_replies += 1
+            if prev and prev != event.state and self._probe_missed is None:
+                self._probe_missed = key
+        elif not self.resyncing:
+            # Reported by itself, so the subscriptions work.
+            self._silent_since = self.last_event
+            self._silence_limit = SILENCE_LIMIT
         if prev != event.state:
             _LOGGER.debug(
                 "STATE CHANGE  fn=%d num=%d  %s → %s",

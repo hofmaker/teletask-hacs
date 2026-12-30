@@ -237,6 +237,10 @@ class _TeletaskCentralSensor(CoordinatorEntity, SensorEntity):
         self._attr_unique_id = f"teletask_{hub.central_id}_central_{self._key}"
         self._attr_device_info = {"identifiers": {(DOMAIN, hub.central_id)}}
 
+    @property
+    def available(self) -> bool:
+        return super().available and not self._hub.web_page_missing
+
 
 class TeletaskCentralClockSensor(_TeletaskCentralSensor):
     """The central's own clock (drives its timed functions)."""
